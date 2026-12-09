@@ -41,6 +41,7 @@ package janus
 import (
 	"encoding/binary"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"github.com/imdea-software/swiftpaxos/config"
@@ -64,6 +65,9 @@ const (
 	// transaction after this delay gives up the fast path and settles for a
 	// majority of each shard (slow path)
 	fastTimeout = 2 * time.Second
+	// every checkTicks ticks, all the pending transactions are retried (see
+	// checkPending)
+	checkTicks = 20
 )
 
 // Test hooks.
@@ -93,6 +97,14 @@ type Node struct {
 	// tarjan
 	gen, index, low int
 	onStack         bool
+
+	// incremental execution: a committed local transaction that cannot be
+	// executed yet waits for the uncommitted transaction that blocks it, and
+	// is retried when that one commits (see handleCommit and executeReady)
+	blockedGen int   // the pass (gen) in which this node was found blocked
+	blockedOn  *Node // the uncommitted transaction that blocked it then
+	waitingOn  *Node // the transaction this one is registered with
+	waiters    []*Node
 }
 
 // fent is an access to a key that later conflicting transactions must depend on.
@@ -159,9 +171,14 @@ type Replica struct {
 
 	gen, idx int
 	stack    []*Node
-	dirty    bool
+	// committed transactions to try to execute: newly committed local ones,
+	// and those that were waiting for a transaction that just committed
+	ready []*Node
+	ticks int
 
 	fastPaths, slowPaths int
+	executed             int
+	missed               atomic.Int64 // read by the tests
 }
 
 // New creates a Janus replica. shardSize is the number of replicas per shard
@@ -237,9 +254,8 @@ func (r *Replica) run() {
 		case <-tick.C:
 			r.onTick()
 		}
-		if r.dirty {
-			r.dirty = false
-			r.executePending()
+		if len(r.ready) > 0 {
+			r.executeReady()
 		}
 	}
 }
@@ -765,13 +781,21 @@ func (r *Replica) handleCommit(m *Commit) {
 		r.cover(n)
 		if !n.done {
 			r.pending[n.Id] = n
+			r.ready = append(r.ready, n)
 		}
 	}
+	// the transactions that were waiting for n may be executable now
+	for _, w := range n.waiters {
+		w.waitingOn = nil
+		if !w.done {
+			r.ready = append(r.ready, w)
+		}
+	}
+	n.waiters = nil
 	for _, p := range r.inquirers[n.Id] {
 		r.SendMsg(p, r.commitRPC, m)
 	}
 	delete(r.inquirers, n.Id)
-	r.dirty = true
 }
 
 // handleInquire answers with the dependencies of a transaction once it is
@@ -787,29 +811,68 @@ func (r *Replica) handleInquire(m *Inquire) {
 
 // ---- execution ----
 
-func (r *Replica) executePending() {
-	ids := make([]TxnId, 0, len(r.pending))
-	for id := range r.pending {
-		ids = append(ids, id)
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i].less(ids[j]) })
-	for _, id := range ids {
-		n := r.pending[id]
-		if n == nil || n.done {
-			delete(r.pending, id)
-			continue
-		}
+// executeReady tries to execute the transactions of r.ready, and those they
+// depend on. Instead of rescanning every pending transaction after each
+// commit, a transaction that cannot be executed is registered with the
+// uncommitted transaction that blocks it (wait), and comes back in r.ready
+// when that one commits.
+//
+// A pass is a single run of Tarjan's algorithm with several roots: a node is
+// visited at most once per pass. When the search from a root reaches an
+// uncommitted transaction b, every node still on the stack reaches b (Tarjan's
+// invariant), so it cannot be executed either: it is marked blocked (by b) for
+// the rest of the pass, and a later search that reaches it stops there.
+func (r *Replica) executeReady() {
+	for len(r.ready) > 0 {
+		q := r.ready
+		r.ready = nil
+		sort.Slice(q, func(i, j int) bool { return q[i].Id.less(q[j].Id) })
 		r.gen++
 		r.idx = 0
-		r.stack = r.stack[:0]
-		r.strongConnect(n)
+		for _, n := range q {
+			if n.done || !n.local || n.Status != COMMITTED {
+				continue
+			}
+			if n.gen == r.gen {
+				// visited by an earlier search of this pass: either
+				// executed (done) or blocked
+				if n.blockedGen == r.gen {
+					r.wait(n, n.blockedOn)
+				}
+				continue
+			}
+			r.stack = r.stack[:0]
+			if b := r.strongConnect(n); b != nil {
+				for _, x := range r.stack {
+					x.onStack = false
+					x.blockedGen, x.blockedOn = r.gen, b
+					if x.local && x.Status == COMMITTED && !x.done {
+						r.wait(x, b)
+					}
+				}
+				r.stack = r.stack[:0]
+			}
+		}
 	}
 }
 
+// wait registers the committed transaction x with the uncommitted transaction
+// b that prevents its execution. Being registered with one uncommitted
+// transaction is enough: when it commits, x is retried and, if still blocked,
+// registered with the next one.
+func (r *Replica) wait(x, b *Node) {
+	if x.waitingOn != nil && x.waitingOn.Status != COMMITTED {
+		return
+	}
+	x.waitingOn = b
+	b.waiters = append(b.waiters, x)
+}
+
 // strongConnect is Tarjan's algorithm over the dependency graph. It returns
-// false if some ancestor is not committed yet (in which case it is inquired,
-// unless it involves this replica, which then waits for its Commit).
-func (r *Replica) strongConnect(v *Node) bool {
+// the first uncommitted ancestor it finds (which it inquires, unless it
+// involves this replica, which then waits for its Commit), or nil once v and
+// its ancestors are executed.
+func (r *Replica) strongConnect(v *Node) *Node {
 	v.gen, v.index, v.low = r.gen, r.idx, r.idx
 	r.idx++
 	r.stack = append(r.stack, v)
@@ -822,15 +885,18 @@ func (r *Replica) strongConnect(v *Node) bool {
 		}
 		if w.Status != COMMITTED {
 			r.inquire(w)
-			return false
+			return w
 		}
 		if w.gen != r.gen {
-			if !r.strongConnect(w) {
-				return false
+			if b := r.strongConnect(w); b != nil {
+				return b
 			}
 			if w.low < v.low {
 				v.low = w.low
 			}
+		} else if w.blockedGen == r.gen {
+			// found blocked earlier in this pass
+			return w.blockedOn
 		} else if w.onStack && w.index < v.low {
 			v.low = w.index
 		}
@@ -855,10 +921,11 @@ func (r *Replica) strongConnect(v *Node) bool {
 			}
 		}
 	}
-	return true
+	return nil
 }
 
 func (r *Replica) execute(n *Node) {
+	r.executed++
 	vals := make([][]byte, len(n.Cmds))
 	for i := range n.Cmds {
 		if r.inShard(&n.Cmds[i], r.shard) {
@@ -892,8 +959,9 @@ func (r *Replica) inquire(w *Node) {
 // ---- timers ----
 
 func (r *Replica) onTick() {
-	if len(r.pending) > 0 {
-		r.dirty = true
+	r.ticks++
+	if r.ticks%checkTicks == 0 && len(r.pending) > 0 {
+		r.checkPending()
 	}
 	now := time.Now()
 	for id, cs := range r.coords {
@@ -903,5 +971,19 @@ func (r *Replica) onTick() {
 		// some replicas did not answer: settle for a majority (slow path)
 		cs.timedOut = true
 		r.checkPreAccepted(id, cs)
+	}
+}
+
+// checkPending retries every pending transaction. Wake-ups (handleCommit)
+// should leave nothing to do here: a transaction executed by this pass is
+// counted and logged as missed.
+func (r *Replica) checkPending() {
+	before := r.executed
+	for _, n := range r.pending {
+		r.ready = append(r.ready, n)
+	}
+	r.executeReady()
+	if d := r.executed - before; d > 0 {
+		r.Printf("janus: %d transactions executed by the periodic check (%d in total)", d, r.missed.Add(int64(d)))
 	}
 }

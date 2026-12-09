@@ -236,14 +236,27 @@ func TestConcurrentTxns(t *testing.T) {
 	}
 }
 
+// TestConcurrentTxnsLoad runs many more concurrent clients on few keys, so
+// that transactions often wait for the commit of others before they can
+// execute. Every transaction must be executed when the transactions it waits
+// for commit, not by the periodic check (see checkPending).
+func TestConcurrentTxnsLoad(t *testing.T) {
+	for _, cfg := range []struct{ n, shard, port int }{{6, 3, 17700}, {5, 1, 17800}} {
+		cfg := cfg
+		t.Run(fmt.Sprintf("n%d_shard%d", cfg.n, cfg.shard), func(t *testing.T) {
+			testConcurrentLoad(t, cfg.n, cfg.shard, cfg.port, 32, 20)
+		})
+	}
+}
+
 func testConcurrent(t *testing.T, n, shardSize, port int) {
+	testConcurrentLoad(t, n, shardSize, port, 6, 60)
+}
+
+func testConcurrentLoad(t *testing.T, n, shardSize, port, clients, perCli int) {
 	reps, addrs, mu, traces := startCluster(t, n, shardSize, port)
 	lay := reps[0].lay
-	const (
-		clients = 6
-		perCli  = 60
-		keys    = 6
-	)
+	const keys = 6
 	all := make([][]obs, clients)
 	var wg sync.WaitGroup
 	for ci := 0; ci < clients; ci++ {
@@ -318,6 +331,11 @@ func testConcurrent(t *testing.T, n, shardSize, port int) {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	for _, r := range reps {
+		if m := r.missed.Load(); m > 0 {
+			t.Errorf("replica %d: %d transactions executed by the periodic check (missed wake-ups)", r.Id, m)
+		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
