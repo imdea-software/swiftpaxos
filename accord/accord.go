@@ -116,6 +116,7 @@ type txn struct {
 	cmds      []state.Command // those of this replica's shard
 	acc       []access
 	recorded  bool // registered in the conflict lists
+	dead      bool // forgotten: its entries in the conflict lists are dead
 	phase     int8
 	ts        Ts
 	deps      []TxnId
@@ -145,6 +146,7 @@ type kent struct {
 // initial timestamps of the transactions forgotten from it (all, and writes).
 type keyState struct {
 	ents       []kent
+	dead       int // entries of forgotten transactions, removed lazily
 	tsAll, tsW Ts
 	t0All, t0W Ts
 }
@@ -208,7 +210,11 @@ type Replica struct {
 	acceptOKRPC, commitRPC, commitOKRPC, stableRPC      uint8
 	readRPC, readOKRPC, applyRPC, appliedRPC, forgetRPC uint8
 
-	hlc    uint64
+	hlc uint64
+	// the data of this replica's shard. A hash map rather than the replica's
+	// State (a tree, for SCAN, which Accord does not support): writing 10 keys
+	// per transaction in the tree took a quarter of the event loop
+	store  map[state.Key]state.Value
 	txns   map[TxnId]*txn
 	keys   map[state.Key]*keyState
 	coords map[TxnId]*coordState
@@ -218,6 +224,9 @@ type Replica struct {
 	forget []TxnId
 	ready  []*txn
 	selfq  []fastrpc.Serializable
+
+	out     []*outbox // per peer (net.go)
+	replies chan clientReply
 
 	fast, medium, slow int
 	executed           int
@@ -246,9 +255,15 @@ func New(alias string, id int, peerAddrList []string, shardSize int, conf *confi
 		f:        lay.F(),
 		optimise: opt,
 		msgs:     make(chan fastrpc.Serializable, defs.CHAN_BUFFER_SIZE),
+		store:    make(map[state.Key]state.Value),
 		txns:     make(map[TxnId]*txn),
 		keys:     make(map[state.Key]*keyState),
 		coords:   make(map[TxnId]*coordState),
+		replies:  make(chan clientReply, defs.CHAN_BUFFER_SIZE),
+	}
+	r.out = make([]*outbox, len(peerAddrList))
+	for p := range r.out {
+		r.out[p] = newOutbox()
 	}
 	r.gone[0], r.gone[1] = make(map[TxnId]struct{}), make(map[TxnId]struct{})
 	reg := func(m fastrpc.Serializable) uint8 { return r.RPC.Register(m, r.msgs) }
@@ -277,17 +292,32 @@ func (r *Replica) run() {
 	if closestPeers {
 		r.ComputeClosestPeers()
 	}
+	for p := range r.out {
+		if int32(p) != r.Id {
+			go r.flusher(int32(p), r.out[p])
+		}
+	}
+	go r.replier()
 	go r.WaitForClientConnections()
 
-	tick := time.NewTicker(tickPeriod)
+	// A goroutine turns the ticks into messages: a timer channel in the select
+	// below made Go read the clock at every iteration (13% of the event loop).
+	go func() {
+		tick := time.NewTicker(tickPeriod)
+		defer tick.Stop()
+		for range tick.C {
+			if r.Shutdown {
+				return
+			}
+			r.msgs <- tickMsg{}
+		}
+	}()
 	for !r.Shutdown {
 		select {
 		case m := <-r.ProposeChan:
 			r.handlePropose(m)
 		case m := <-r.msgs:
 			r.dispatch(m)
-		case <-tick.C:
-			r.onTick()
 		}
 		r.drain()
 	}
@@ -342,6 +372,8 @@ func (r *Replica) dispatch(m fastrpc.Serializable) {
 		r.handleApplied(m)
 	case *Forget:
 		r.handleForget(m)
+	case tickMsg:
+		r.onTick()
 	}
 }
 
@@ -352,7 +384,7 @@ func (r *Replica) send(p int32, code uint8, m fastrpc.Serializable) {
 		r.selfq = append(r.selfq, m)
 		return
 	}
-	r.SendMsg(p, code, m)
+	r.out[p].put(code, m)
 }
 
 // ---- helpers ----
@@ -495,7 +527,7 @@ func (r *Replica) conflicting(acc []access, self *txn, f func(y *txn)) {
 			continue
 		}
 		for _, e := range ks.ents {
-			if e.x != self && e.x.mark != r.stamp && (a.write || e.write) {
+			if e.x != self && !e.x.dead && e.x.mark != r.stamp && (a.write || e.write) {
 				e.x.mark = r.stamp
 				f(e.x)
 			}
@@ -556,12 +588,20 @@ func (r *Replica) unrecord(x *txn) {
 		if ks == nil {
 			continue
 		}
-		for i := range ks.ents {
-			if ks.ents[i].x == x {
-				ks.ents[i] = ks.ents[len(ks.ents)-1]
-				ks.ents = ks.ents[:len(ks.ents)-1]
-				break
+		// the entry stays until dead ones are half of the list (finding it
+		// in the list of a hot key took 15% of the event loop)
+		ks.dead++
+		if 2*ks.dead >= len(ks.ents) {
+			live := ks.ents[:0]
+			for _, e := range ks.ents {
+				if !e.x.dead && e.x != x {
+					live = append(live, e)
+				}
 			}
+			for i := len(live); i < len(ks.ents); i++ {
+				ks.ents[i] = kent{}
+			}
+			ks.ents, ks.dead = live, 0
 		}
 		ks.tsAll, ks.t0All = maxTs(ks.tsAll, x.ts), maxTs(ks.t0All, x.id)
 		if a.write {
@@ -569,6 +609,7 @@ func (r *Replica) unrecord(x *txn) {
 		}
 	}
 	x.recorded = false
+	x.dead = true
 }
 
 // ---- coordinator ----
@@ -1016,12 +1057,12 @@ func (r *Replica) reply(cs *coordState, vals []state.Value) {
 	if v == nil {
 		v = state.NIL()
 	}
-	r.ReplyProposeTS(&defs.ProposeReplyTS{
+	r.replies <- clientReply{&defs.ProposeReplyTS{
 		OK:        defs.TRUE,
 		CommandId: cs.client.CommandId,
 		Value:     v,
 		Timestamp: cs.client.Timestamp,
-	}, cs.client.Reply, cs.client.Mutex)
+	}, cs.client.Reply}
 }
 
 // ---- replica side ----
@@ -1170,7 +1211,7 @@ func (r *Replica) progress(x *txn) {
 		var vals []KV
 		for _, a := range accessOf(x.cmds) {
 			if readsKey(x.cmds, a.k) {
-				v, ok := r.State.Read(a.k)
+				v, ok := r.store[a.k]
 				vals = append(vals, KV{a.k, v, ok})
 			}
 		}
@@ -1181,7 +1222,11 @@ func (r *Replica) progress(x *txn) {
 		return
 	}
 	for _, w := range x.apply.Writes {
-		r.State.Write(w.K, w.V, w.Present)
+		if w.Present {
+			r.store[w.K] = w.V
+		} else {
+			delete(r.store, w.K)
+		}
 	}
 	x.executed = true
 	r.executed++
