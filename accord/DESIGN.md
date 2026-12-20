@@ -214,8 +214,8 @@ it:
 - A PreAccept is contended if one of its keys had a transaction with an
   initial timestamp in the last 100 ms recorded on it, or a PreAccept over it
   is held (`preaccept_deadline_contention_window`).
-- `Y` is half the largest round trip measured at start-up
-  (`ComputeClosestPeers`), at most 200 ms. A PreAccept is released at
+- `Y` is half the largest round trip measured at start-up (the smallest
+  of the beacon round trips to each peer, `MinLatencies`), at most 200 ms. A PreAccept is released at
   `min(t0 + Y, arrival + 200 ms)` (`preaccept_deadline_max_penalty`), and
   only after every held PreAccept with a lower `t0`.
 - The option is `accordDeadline` (`-accordDeadline`): `on` (the default),
@@ -257,6 +257,23 @@ Choices the pseudocode leaves open, or that the tests showed necessary:
   guards on the phase (lines 32, 42), which only matter for recovery.
 - **Reads.** A shard whose commands read nothing (only `PUT`, `DELETE`)
   gets no `Read`. `GET`, `INCR` and `UPDATE` read their key.
+- **The nearest replica** of a shard, where the coordinator reads, is the
+  first of the shard in `PreferredPeerOrder`, which `orderPeers` sorts by
+  the smallest beacon round trip to each peer (`replica.MinLatencies`).
+  swiftpaxos's `ComputeClosestPeers` orders by the sum of the round trips
+  received divided by the number of beacons sent, so replies lost or late
+  under load made same-region peers look far away: on AWS (20 December),
+  reads went across continents, and a read of a hot key waited up to 3 s.
+  The replica logs the order it uses at start-up.
+- **Read diagnostics.** Every 10 s, the busy log line also counts the Reads
+  answered at once, and those that waited for an uncommitted or an
+  unexecuted dependency, with the mean wait of each (`readStats`).
+- **Routing in the client** (`client/route.go`, off by default): with
+  `SWIFTPAXOS_ROUTE_SHARDSIZE=k`, the client sends a transaction to the
+  replica of its first key's shard in its own data center instead of its
+  closest replica. Coordination is then spread over the data center's
+  replicas, and a transaction on a single shard is coordinated by one of
+  its replicas, so it takes the fast quorum of §B.1.
 - **Not supported:** `SCAN` (a transaction with one is answered with no
   results).
 - **The guard** (`state.GUARD`, `state.Guard(column)`) is a pseudo-command
