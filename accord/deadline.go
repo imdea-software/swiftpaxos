@@ -19,7 +19,6 @@ import (
 	"container/heap"
 	"fmt"
 	"io"
-	"math"
 	"strings"
 	"time"
 
@@ -31,9 +30,6 @@ const (
 	// of the Java implementation (their defaults)
 	deadlineWindow     = 100 * time.Millisecond
 	deadlineMaxPenalty = 200 * time.Millisecond
-	// the number of beacons ComputeClosestPeers sends to each peer (it sums
-	// their round trips in Latencies)
-	beaconsPerPeer = 20
 )
 
 // ParseDeadline reads the value of the accordDeadline option: off (or none),
@@ -100,13 +96,15 @@ func (r *Replica) initDeadline(opt time.Duration) {
 		r.deadlineY = uint64(opt.Microseconds())
 	default:
 		var max int64
+		r.M.Lock()
 		for p := 0; p < r.N; p++ {
-			if int32(p) != r.Id && r.Latencies[p] != math.MaxInt64 && r.Latencies[p] > max {
-				max = r.Latencies[p]
+			if int32(p) != r.Id && r.MinLatencies[p] > max {
+				max = r.MinLatencies[p]
 			}
 		}
-		// half the mean round trip, in microseconds
-		r.deadlineY = uint64(max / beaconsPerPeer / 2 / 1000)
+		r.M.Unlock()
+		// half the smallest round trip to the farthest replica, in microseconds
+		r.deadlineY = uint64(max / 2 / 1000)
 	}
 	if r.deadlineY > uint64(deadlineMaxPenalty.Microseconds()) {
 		r.deadlineY = uint64(deadlineMaxPenalty.Microseconds())

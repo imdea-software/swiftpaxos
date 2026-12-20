@@ -318,6 +318,7 @@ func (r *Replica) run() {
 	r.ConnectToPeers()
 	if closestPeers {
 		r.ComputeClosestPeers()
+		r.orderPeers()
 	}
 	r.initDeadline(r.deadlineOpt)
 	for p := range r.out {
@@ -467,6 +468,36 @@ func (r *Replica) forgotten(id TxnId) bool {
 }
 
 // nearestOf returns the nearest replica of shard s (this one if it is a replica of s).
+// orderPeers orders the peers by the smallest round trip measured to them
+// (ComputeClosestPeers orders them by the sum of the round trips over the
+// beacons sent, which lost or late replies skew: on AWS, it put replicas of
+// the same zone behind others on other continents).
+func (r *Replica) orderPeers() {
+	r.M.Lock()
+	rtt := append([]int64(nil), r.MinLatencies...)
+	r.M.Unlock()
+	order := make([]int32, 0, r.N)
+	for p := int32(0); p < int32(r.N); p++ {
+		if p != r.Id {
+			order = append(order, p)
+		}
+	}
+	unknown := func(p int32) bool { return rtt[p] <= 0 }
+	sort.SliceStable(order, func(i, j int) bool {
+		a, b := order[i], order[j]
+		if unknown(a) != unknown(b) {
+			return !unknown(a)
+		}
+		return rtt[a] < rtt[b]
+	})
+	r.PreferredPeerOrder = append(order, r.Id)
+	var b strings.Builder
+	for _, p := range order {
+		fmt.Fprintf(&b, " %d:%.1f", p, float64(rtt[p])/1e6)
+	}
+	r.Printf("accord: peers by smallest round trip (ms):%s", b.String())
+}
+
 func (r *Replica) nearestOf(s int) int32 {
 	if s == r.shard {
 		return r.Id

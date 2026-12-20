@@ -56,6 +56,10 @@ type Replica struct {
 
 	Ewma      []float64
 	Latencies []int64
+	// the smallest round trip measured to each peer, in nanoseconds (0: none
+	// yet): unlike Latencies (a sum over the beacons sent), it is not skewed
+	// by lost or late replies
+	MinLatencies []int64
 
 	Dt *defs.LatencyTable
 }
@@ -95,8 +99,9 @@ func New(alias string, id, f int, addrs []string, thrifty, exec, lread bool, con
 		Beacon:  false,
 		Durable: false,
 
-		Ewma:      make([]float64, n),
-		Latencies: make([]int64, n),
+		Ewma:         make([]float64, n),
+		Latencies:    make([]int64, n),
+		MinLatencies: make([]int64, n),
 
 		Dt: defs.NewLatencyTable(defs.LatencyConf, defs.IP(), addrs),
 	}
@@ -443,7 +448,11 @@ func (r *Replica) replicaListener(rid int, reader *bufio.Reader) {
 				break
 			}
 			r.M.Lock()
-			r.Latencies[rid] += time.Now().UnixNano() - gbeaconReply.Timestamp
+			rtt := time.Now().UnixNano() - gbeaconReply.Timestamp
+			r.Latencies[rid] += rtt
+			if m := r.MinLatencies[rid]; m == 0 || rtt < m {
+				r.MinLatencies[rid] = rtt
+			}
 			r.M.Unlock()
 			now := time.Now().UnixNano()
 			r.Ewma[rid] = 0.99*r.Ewma[rid] + 0.01*float64(now-gbeaconReply.Timestamp)
