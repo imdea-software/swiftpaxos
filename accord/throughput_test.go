@@ -34,11 +34,24 @@ func TestThroughput(t *testing.T) {
 	perRep := envInt("ACCORD_CLIENTS", 64)
 	hot := envInt("ACCORD_HOT", 100)
 	cold := envInt("ACCORD_COLD", 100000)
+	shard := envInt("ACCORD_SHARD", 0) // replicas per shard (0: one shard)
+	mp := envInt("ACCORD_MP", 10)      // % of transactions on two shards
 	mode := os.Getenv("ACCORD_OPT")
 	if mode == "" {
 		mode = "local"
 	}
-	reps, addrs, _, _ := startCluster(t, n, 0, mode)
+	reps, addrs, _, _ := startCluster(t, n, shard, mode)
+	lay := reps[0].lay
+	shards := lay.NumShards()
+	// a key of shard s among the first m keys of that shard
+	keyOf := func(rnd *rand.Rand, s, m int) int64 {
+		for {
+			k := int64(rnd.Intn(m * shards))
+			if lay.ShardOfKey(state.Key(k)) == s {
+				return k
+			}
+		}
+	}
 	execHook = nil
 
 	var done atomic.Bool
@@ -53,9 +66,19 @@ func TestThroughput(t *testing.T) {
 			c := dial(t, addrs[ci%n], int32(ci+1))
 			rnd := rand.New(rand.NewSource(int64(ci)))
 			for i := 0; !done.Load(); i++ {
-				cmds := []state.Command{client.Incr(int64(rnd.Intn(hot)), "f", 1)}
+				// the home shard, and another one for multi-partition ones
+				home := rnd.Intn(shards)
+				other := home
+				if shards > 1 && rnd.Intn(100) < mp {
+					other = (home + 1 + rnd.Intn(shards-1)) % shards
+				}
+				cmds := []state.Command{client.Incr(keyOf(rnd, home, hot), "f", 1)}
 				for j := 0; j < 9; j++ {
-					cmds = append(cmds, client.Incr(int64(hot+rnd.Intn(cold)), "f", 1))
+					s := home
+					if j%2 == 1 {
+						s = other
+					}
+					cmds = append(cmds, client.Incr(int64(hot*shards)+keyOf(rnd, s, cold), "f", 1))
 				}
 				s := time.Now()
 				if _, err := c.do(cmds, int32(i)); err != nil {
