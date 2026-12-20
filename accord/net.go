@@ -10,29 +10,35 @@ import (
 	fastrpc "github.com/imdea-software/swiftpaxos/rpc"
 )
 
-// The event loop does not write to the network: replica.SendMsg would take
-// the replica's lock and make a system call for every message. It marshals
-// each message into the outbox of its destination, and a goroutine per peer
-// writes what accumulated in one call. Client replies go to another goroutine,
-// which flushes each client connection once per batch.
+// The event loop neither marshals nor writes messages: replica.SendMsg would
+// take the replica's lock and make a system call for every message. It queues
+// each message in the outbox of its destination, and a goroutine per peer
+// marshals what accumulated and writes it in one call. A message must not be
+// modified once sent (they are built for the send, or carry slices that are
+// only read afterwards). Client replies go to another goroutine, which flushes
+// each client connection once per batch.
+
+type queued struct {
+	code uint8
+	m    fastrpc.Serializable
+}
 
 // outbox holds the messages to a peer not yet written.
 type outbox struct {
 	mu    sync.Mutex
-	buf   *bytes.Buffer // being filled by the event loop
-	spare *bytes.Buffer
+	q     []queued // being filled by the event loop
+	spare []queued
 	kick  chan struct{}
 }
 
 func newOutbox() *outbox {
-	return &outbox{buf: new(bytes.Buffer), spare: new(bytes.Buffer), kick: make(chan struct{}, 1)}
+	return &outbox{kick: make(chan struct{}, 1)}
 }
 
-// put marshals a message into the outbox (event loop).
+// put queues a message (event loop).
 func (o *outbox) put(code uint8, m fastrpc.Serializable) {
 	o.mu.Lock()
-	o.buf.WriteByte(code)
-	m.Marshal(o.buf)
+	o.q = append(o.q, queued{code, m})
 	o.mu.Unlock()
 	select {
 	case o.kick <- struct{}{}:
@@ -40,27 +46,33 @@ func (o *outbox) put(code uint8, m fastrpc.Serializable) {
 	}
 }
 
-// flusher writes the outbox of peer p to its connection, until shutdown.
+// flusher marshals and writes the messages to peer p, until shutdown.
 func (r *Replica) flusher(p int32, o *outbox) {
+	var buf bytes.Buffer
 	for range o.kick {
 		if r.Shutdown {
 			return
 		}
 		o.mu.Lock()
-		b := o.buf
-		o.buf = o.spare
+		q := o.q
+		o.q = o.spare[:0]
 		o.mu.Unlock()
-		if b.Len() > 0 {
+		for i := range q {
+			buf.WriteByte(q[i].code)
+			q[i].m.Marshal(&buf)
+			q[i] = queued{}
+		}
+		if buf.Len() > 0 {
 			r.M.Lock()
 			if w := r.PeerWriters[p]; w != nil {
-				w.Write(b.Bytes())
+				w.Write(buf.Bytes())
 				w.Flush()
 			}
 			r.M.Unlock()
+			buf.Reset()
 		}
-		b.Reset()
 		o.mu.Lock()
-		o.spare = b
+		o.spare = q[:0]
 		o.mu.Unlock()
 	}
 }
