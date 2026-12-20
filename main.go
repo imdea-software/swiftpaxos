@@ -182,7 +182,9 @@ func runSingleClient(c *config.Config, i int, verbose bool) {
 		log.Fatal(err)
 	}
 	if p := strings.ToLower(c.Protocol); p == "janus" || p == "accord" {
-		b.WaitReplies(b.ClosestId)
+		for _, r := range b.ReplyFrom() {
+			b.WaitReplies(r)
+		}
 		b.LoopTxn(c.TxnSize)
 	} else if p == "swiftpaxos" {
 		cl := swift.NewClient(b, len(c.ReplicaAddrs))

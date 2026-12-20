@@ -59,6 +59,7 @@ func (c *BufferClient) Execute(txn []state.Command) ([]state.Value, error) {
 		}
 	}
 	if c.Transactional {
+		c.routeTxn(txn)
 		c.SendCommand(state.Command{Op: state.TXN, V: state.EncodeTxn(txn)})
 		r := <-c.Reply
 		vals, err := state.DecodeValues(r.Val)

@@ -27,6 +27,11 @@ type Client struct {
 	ClientId  int32
 	LeaderId  int
 	ClosestId int // also co-located
+	// route[s]: the replica of shard s in the client's data center, when
+	// routing to the home shard is on (route.go); routeTo: the destination
+	// of the next proposal (-1: ClosestId)
+	route   []int
+	routeTo int
 
 	Ping []float64
 
@@ -64,6 +69,7 @@ func NewClientLog(server, maddr string, mport int, fast, leaderless, verbose boo
 		ClientId:  int32(uuid.New().ID()),
 		LeaderId:  -1,
 		ClosestId: -1,
+		routeTo:   -1,
 
 		Fast:       fast,
 		Verbose:    verbose,
@@ -105,6 +111,7 @@ func (c *Client) Connect() error {
 	}
 	c.Printf("replicas: %s", c.replicas)
 	c.Printf("closest alive: %d", c.ClosestId)
+	c.setupRoute()
 
 	c.dt = defs.NewLatencyTable(defs.LatencyConf, defs.IP(), c.replicas)
 
@@ -184,7 +191,11 @@ func (c *Client) SendProposal(cmd defs.Propose) {
 	d := c.LeaderId
 	if c.Leaderless {
 		d = c.ClosestId
+		if c.routeTo >= 0 {
+			d = c.routeTo
+		}
 	}
+	c.routeTo = -1
 
 	if !c.Fast {
 		c.Println("sending command", cmd.CommandId, "to", d)
@@ -206,6 +217,9 @@ func (c *Client) SendProposal(cmd defs.Propose) {
 // SendCommand sends a command and returns its sequence number.
 func (c *Client) SendCommand(cmd state.Command) int32 {
 	c.seqnum++
+	if c.route != nil && c.routeTo < 0 && state.HasKey(cmd.Op) {
+		c.routeTo = c.routeOf(cmd.K)
+	}
 	c.SendProposal(defs.Propose{
 		CommandId: c.seqnum,
 		ClientId:  c.ClientId,

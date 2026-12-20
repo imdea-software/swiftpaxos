@@ -60,7 +60,9 @@ func Client_Connect(h C.longlong) {
 		log.Fatal("Stopping")
 	}
 	if cl.Leaderless {
-		cl.WaitReplies(cl.ClosestId)
+		for _, r := range cl.ReplyFrom() {
+			cl.WaitReplies(r)
+		}
 	} else {
 		cl.WaitReplies(cl.LeaderId)
 	}
