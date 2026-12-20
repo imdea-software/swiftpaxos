@@ -34,8 +34,8 @@ Versions compared:
 |---|---|---|
 | 1 | Privileged-coordinator fast path (§B.1) | to fix |
 | 2 | Which replica coordinates (client routing) | to fix (option exists, off by default) |
-| 3 | Where a transaction executes | same for Calvin |
-| 4 | Throughput at high contention | open |
+| 3 | Execution at the replicas | same for Calvin |
+| 4 | Who executes a contended transaction (backlog execution) | to fix |
 | 5 | Which replica a coordinator reads from | same rule, static in Go |
 | 6 | Deadline-ordered delivery of PreAccepts | same rule, static in Go |
 | 7 | Threads and CPU | intended |
@@ -116,7 +116,7 @@ Java.
 
 **Fix.** Turn routing on by default for Accord, once entry 1 is fixed.
 
-## 3. Where a transaction executes — same for Calvin
+## 3. Execution at the replicas — same for Calvin
 
 **Java.** The coordinator reads, computes the writes (`Txn.execute` in
 `ExecuteTxn`) and sends them to the replicas. Execution at the replicas
@@ -128,27 +128,54 @@ turns `SET f += 1` into an automatic read (`TransactionStatement`).
 **Go.** Always at the coordinator (Figure 12 of the paper): it reads each
 shard at one replica, computes the writes and sends `Apply`.
 
-## 4. Throughput at high contention — open
+## 4. Who executes a contended transaction (backlog execution) — to fix
 
-At ci = 0.01 (300 hot records), Go levels off at about 2,000 tx/s from 256
-clients per site (2,218 at 2,048), whichever replicas it reads from. Its
-event loops are 3–7% busy, and reads wait 1.6–2 s for the earlier
-transactions on their hot record to be applied. Java (Accord-opt) reaches
-5,167 tx/s.
+**Java.** The image turns on backlog execution:
 
-A simulation of execution at the coordinator gives the same ceiling as Go,
-between 2,000 and 2,500 tx/s (cassandra-evaluation,
-`results/aws_20261220_goaccord2/chain_sim.py`). A transaction on two
-partitions sends its writes only once both of its reads are back, which ties
-the queues of the hot records together. Without such transactions the
-ceiling would be near 4,000 tx/s.
+```yaml
+coordinator_backlog_execution: DESIGNATED
+coordinator_backlog_execution_multi_key: true
+coordinator_backlog_execution_follow: true
+coordinator_backlog_execution_follow_delegation: PRECEDENCE
+relay_remote_apply: true
+```
 
-Java must therefore avoid this in some way not identified yet: for instance,
-by applying each partition's part of a multi-partition transaction without
-waiting for the other partition's reads, or by letting a read go ahead of
-earlier writes that cannot change what it reads. To find out: read how Java
-executes and applies a multi-partition transaction (`ExecuteTxn`, `Apply`,
-`ReadData`, `CommandsForKey`).
+(accord-core: `ProtocolModifiers.CoordinatorBacklogExecution`,
+`local/cfk/ExecuteTxnBacklog`; the default in accord-core is `ON_RECOVERY`).
+A designated replica of a transaction's home key executes it on behalf of its
+original coordinator once it is ready to execute, if that coordinator is not
+nearby. Having executed a transaction, it also takes over the transactions
+queued behind it on its other keys, so a key's chain of conflicting
+transactions executes in one region and the coordinators delegate to it.
+Multi-key transactions are included. With `relay_remote_apply`, it sends one
+Apply per remote region, which that region's designated replica relays. The
+executing replica still reads, computes the writes and sends Apply, as a
+coordinator does, so this works for any transaction, including ones whose
+writes depend on reads elsewhere (the invariant check).
+
+**Go.** Each transaction is executed by its own coordinator (Figure 12). On a
+hot record, a transaction's read waits for the previous transaction's writes,
+which its coordinator sent only once its own reads were back. Consecutive
+transactions on a hot record usually come from coordinators in different
+regions, so each one costs a one-way delay between two regions, about 73 ms
+on average. The coordinator also waits for every shard's reads before it
+sends any write, which ties together the queues of the hot records of a
+two-partition transaction.
+
+**Effect.** At ci = 0.01 (300 hot records), Go levels off at about 2,000
+tx/s from 256 clients per site (2,218 at 2,048), with its event loops 3–7%
+busy and reads waiting 1.6–2 s for earlier transactions on their hot record.
+Java reaches 5,167 tx/s. A simulation of execution at the coordinator gives
+Go's ceiling, between 2,000 and 2,500 tx/s, and near 4,000 without
+two-partition transactions (cassandra-evaluation,
+`results/aws_20261220_goaccord2/chain_sim.py`). Backlog execution replaces
+the 73 ms per transaction by a delay within one region, which explains how
+Java gets past both bounds.
+
+**Fix.** Implement backlog execution: a designated replica per key (for
+instance the replica of the key's shard in one fixed region) executes the
+transactions queued on it. It keeps execution at a coordinator, so it does
+not change the guarantees.
 
 ## 5. Which replica a coordinator reads from — same rule, static in Go
 
