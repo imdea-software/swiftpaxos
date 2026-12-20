@@ -104,13 +104,12 @@ the configuration:
 
 The Java code computes the same sizes: `Shard.fastQuorumSize`, 4 when
 unoptimised and 3 with the privileged coordinator with dependencies. It uses
-the optimisation only when the coordinating node replicates every key of the
-transaction (`TopologyCollector`), and otherwise falls back to 4. The paper
-instead extends §B.1 to every transaction through `Submit`. The toy offers
-both: `accordOptimise: none | local | all` (default `local`, as Java). To
-check: which quorum Cassandra-Accord used in our runs. In Java a transaction
-whose coordinator does not replicate all of its keys waits for 4 regions out
-of 5, but there is a second condition (`TopologyCollector.one`) not read yet.
+the optimisation only for single-key transactions on a shard the coordinator
+replicates (`Node.computeBestDefaultTxnIdFlags`, `TopologyCollector.one`),
+and otherwise falls back to 4. The paper instead extends §B.1 to every
+transaction through `Submit`. The toy offers `accordOptimise: none | local |
+all` (default `local`: 3 of 5 on the coordinator's own shard, for any number
+of keys). None of them is Java's rule: see `JAVA_DIFFERENCES.md`, entry 1.
 
 ## Execution (Figure 12)
 
@@ -191,7 +190,8 @@ on durability.
 ## Decisions
 
 - The optimisation of §B.1 is implemented both ways: `accordOptimise: local`
-  (the default, as Java), `all` (as the paper) and `none`. The option is
+  (the default; not Java's rule, which grants it to single-key transactions
+  only: `JAVA_DIFFERENCES.md`, entry 1), `all` (as the paper) and `none`. The option is
   `accordOptimise` in the configuration file, or the flag `-accordOptimise`.
 - Dependencies are pruned once a transaction is executed everywhere, as
   above.
@@ -199,6 +199,11 @@ on durability.
   name.
 - Deadline-ordered delivery of contended PreAccepts is implemented, as in
   the Cassandra image (below), and on by default.
+
+## Differences with the Java implementation
+
+`JAVA_DIFFERENCES.md` lists them, with their effect on the benchmarks and
+whether the toy should follow Java. Keep it up to date.
 
 ## Deadline-ordered delivery (deadline.go)
 
