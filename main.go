@@ -33,6 +33,7 @@ var (
 	addr         = flag.String("addr", "", "IP addr to use for a replica (override the configuration file)") // FIXME
 	shardSize    = flag.Int("replicasPerShard", 0, "Number of replicas per shard, for sharded protocols such as Janus (override the configuration file)")
 	accordOpt    = flag.String("accordOptimise", "", "Accord: fast-path optimisation of §B.1, none, local or all (override the configuration file)")
+	accordDl     = flag.String("accordDeadline", "", "Accord: deadline-ordered delivery of contended PreAccepts, on, off or a fixed one-way latency (override the configuration file)")
 )
 
 func main() {
@@ -57,6 +58,9 @@ func main() {
 	}
 	if *accordOpt != "" {
 		c.AccordOptimise = *accordOpt
+	}
+	if *accordDl != "" {
+		c.AccordDeadline = *accordDl
 	}
 	defs.LatencyConf = *latency
 

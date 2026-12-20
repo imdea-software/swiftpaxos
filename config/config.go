@@ -85,6 +85,9 @@ type Config struct {
 	// Accord: use of the fast-path optimisation of §B.1 (none, local or all;
 	// empty: local, as the Java implementation)
 	AccordOptimise string
+	// Accord: deadline-ordered delivery of contended PreAccepts (on, off, or
+	// a fixed one-way latency such as 120ms; empty: on, as the Java image)
+	AccordDeadline string
 	// replicas send replies directly to clients
 	Fast bool
 	// address of the leader or nil
@@ -232,6 +235,9 @@ func Read(filename, alias string) (*Config, error) {
 				ok = true
 			case "accordoptimise":
 				c.AccordOptimise, err = expectString(words)
+				ok = true
+			case "accorddeadline":
+				c.AccordDeadline, err = expectString(words)
 				ok = true
 			case "optread":
 				c.Optread, err = expectBool(words)

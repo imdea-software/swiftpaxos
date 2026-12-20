@@ -149,6 +149,8 @@ type keyState struct {
 	dead       int // entries of forgotten transactions, removed lazily
 	tsAll, tsW Ts
 	t0All, t0W Ts
+	// the largest initial timestamp recorded (deadline.go: contention)
+	lastId TxnId
 }
 
 // shardCoord is the coordinator's view of a shard of a transaction.
@@ -234,6 +236,15 @@ type Replica struct {
 	busy       time.Duration
 	lastReport time.Time
 	live       atomic.Int64 // transactions known (read by the tests)
+
+	// deadline-ordered delivery of contended PreAccepts (deadline.go)
+	deadlineOpt time.Duration
+	deadlineY   uint64 // Y, in microseconds (0: off)
+	held        heldQueue
+	heldKeys    map[state.Key]int
+	wakeAt      time.Time
+	dl          deadlineStats
+	heldTotal   int // PreAccepts held (read by the tests)
 }
 
 // New creates an Accord replica. shardSize is the number of replicas per shard
@@ -250,6 +261,10 @@ func New(alias string, id int, peerAddrList []string, shardSize int, conf *confi
 	if err != nil {
 		logger.Fatal(err)
 	}
+	dopt, err := ParseDeadline(conf.AccordDeadline)
+	if err != nil {
+		logger.Fatal(err)
+	}
 	r := &Replica{
 		Replica:  replica.New(alias, id, lay.F(), peerAddrList, true, true, false, conf, logger),
 		lay:      lay,
@@ -263,6 +278,9 @@ func New(alias string, id int, peerAddrList []string, shardSize int, conf *confi
 		keys:     make(map[state.Key]*keyState),
 		coords:   make(map[TxnId]*coordState),
 		replies:  make(chan clientReply, defs.CHAN_BUFFER_SIZE),
+
+		deadlineOpt: dopt,
+		heldKeys:    make(map[state.Key]int),
 	}
 	r.out = make([]*outbox, len(peerAddrList))
 	for p := range r.out {
@@ -295,6 +313,7 @@ func (r *Replica) run() {
 	if closestPeers {
 		r.ComputeClosestPeers()
 	}
+	r.initDeadline(r.deadlineOpt)
 	for p := range r.out {
 		if int32(p) != r.Id {
 			go r.flusher(int32(p), r.out[p])
@@ -383,6 +402,8 @@ func (r *Replica) dispatch(m fastrpc.Serializable) {
 		r.handleForget(m)
 	case tickMsg:
 		r.onTick()
+	case deadlineMsg:
+		r.onDeadline()
 	}
 }
 
@@ -587,6 +608,7 @@ func (r *Replica) record(x *txn, shards uint64, cmds []state.Command) {
 			r.keys[a.k] = ks
 		}
 		ks.ents = append(ks.ents, kent{x, a.write})
+		ks.lastId = maxTs(ks.lastId, x.id)
 	}
 }
 
@@ -1076,9 +1098,16 @@ func (r *Replica) reply(cs *coordState, vals []state.Value) {
 
 // ---- replica side ----
 
-// handlePreAccept: lines 9-15.
+// handlePreAccept: lines 9-15, once the PreAccept is due (deadline.go).
 func (r *Replica) handlePreAccept(m *PreAccept) {
 	r.observe(m.Id)
+	if r.holdPreAccept(m) {
+		return
+	}
+	r.preAccept(m)
+}
+
+func (r *Replica) preAccept(m *PreAccept) {
 	x := r.get(m.Id)
 	if x.phase != INITIAL {
 		return // a later phase already reached this replica
@@ -1285,11 +1314,14 @@ func (r *Replica) handleForget(m *Forget) {
 
 func (r *Replica) onTick() {
 	r.ticks++
+	if len(r.held) > 0 {
+		r.releaseHeld() // in case a wake-up was lost
+	}
 	// every 10 s, the share of the time the event loop was busy (it runs on
 	// one core: near 100%, it limits the throughput)
 	if el := time.Since(r.lastReport); el >= 10*time.Second {
-		r.Printf("accord: event loop busy %.0f%%, %d transactions live, %d coordinated",
-			100*r.busy.Seconds()/el.Seconds(), len(r.txns), len(r.coords))
+		r.Printf("accord: event loop busy %.0f%%, %d transactions live, %d coordinated%s",
+			100*r.busy.Seconds()/el.Seconds(), len(r.txns), len(r.coords), r.deadlineReport())
 		r.busy, r.lastReport = 0, time.Now()
 	}
 	if len(r.forget) > 0 {

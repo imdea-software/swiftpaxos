@@ -27,6 +27,10 @@ type execRec struct {
 	writes []KV
 }
 
+// the accordDeadline option of the test clusters (without the round trips
+// measured at start-up, "on" amounts to off)
+var testDeadline = ""
+
 var portCounter int32 = 21000 + int32(os.Getpid()%2000)*10
 
 func startCluster(t *testing.T, n, shardSize int, opt string) ([]*Replica, []string, *sync.Mutex, map[int32][]execRec) {
@@ -61,7 +65,7 @@ func startCluster(t *testing.T, n, shardSize int, opt string) ([]*Replica, []str
 			}
 		}
 	})
-	conf := &config.Config{Proxy: &config.ProxyInfo{}, AccordOptimise: opt}
+	conf := &config.Config{Proxy: &config.ProxyInfo{}, AccordOptimise: opt, AccordDeadline: testDeadline}
 	var wg sync.WaitGroup
 	for i := 0; i < n; i++ {
 		wg.Add(1)
@@ -245,6 +249,43 @@ func TestCounters(t *testing.T) {
 		for _, cfg := range []struct{ n, shard int }{{5, 0}, {6, 3}} {
 			mode, cfg := mode, cfg
 			t.Run(fmt.Sprintf("%s_n%d_shard%d", mode, cfg.n, cfg.shard), func(t *testing.T) {
+				testCounters(t, cfg.n, cfg.shard, mode)
+			})
+		}
+	}
+}
+
+// TestDeadline runs the contended tests with deadline-ordered delivery of the
+// PreAccepts, with a one-way latency of 20 ms (deadline.go).
+func TestDeadline(t *testing.T) {
+	testDeadline = "20ms"
+	defer func() { testDeadline = "" }()
+	for _, cfg := range []struct{ n, shard int }{{5, 0}, {6, 3}} {
+		cfg := cfg
+		t.Run(fmt.Sprintf("counters_n%d_shard%d", cfg.n, cfg.shard), func(t *testing.T) {
+			reps := testCounters(t, cfg.n, cfg.shard, "local")
+			held := 0
+			for _, r := range reps {
+				held += r.heldTotal
+			}
+			t.Logf("%d PreAccepts held", held)
+			if held == 0 {
+				t.Error("no PreAccept was held")
+			}
+		})
+		t.Run(fmt.Sprintf("concurrent_n%d_shard%d", cfg.n, cfg.shard), func(t *testing.T) {
+			testConcurrent(t, cfg.n, cfg.shard, "local", 16, 30)
+		})
+	}
+}
+
+// testCounters: clients increment counters of a few keys concurrently; every
+// value is returned once, and the counters end up at the number of increments.
+func testCounters(t *testing.T, n, shard int, mode string) []*Replica {
+	cfg := struct{ n, shard int }{n, shard}
+	{
+		{
+			{
 				reps, addrs, _, _ := startCluster(t, cfg.n, cfg.shard, mode)
 				const clients, perCli, keys = 24, 25, 6
 				var mu sync.Mutex
@@ -300,7 +341,8 @@ func TestCounters(t *testing.T) {
 					}
 				}
 				logPaths(t, reps)
-			})
+				return reps
+			}
 		}
 	}
 }

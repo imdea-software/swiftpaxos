@@ -197,6 +197,36 @@ on durability.
   above.
 - The package and the protocol are named `accord`; Entente is the paper's
   name.
+- Deadline-ordered delivery of contended PreAccepts is implemented, as in
+  the Cassandra image (below), and on by default.
+
+## Deadline-ordered delivery (deadline.go)
+
+The Cassandra implementation (`service/accord/execution/deadline`, not in
+the paper) holds a contended PreAccept at a replica until `t0 + Y`, where `Y`
+is the largest one-way latency from any replica to this one, and releases
+the held PreAccepts strictly in the order of their `t0`. With synchronised
+clocks, every PreAccept with a lower `t0` has arrived by then: a replica
+sees the transactions of a hot key in timestamp order and proposes `t0` to
+more of them, at the price of up to `Y` of latency. The Go version follows
+it:
+
+- A PreAccept is contended if one of its keys had a transaction with an
+  initial timestamp in the last 100 ms recorded on it, or a PreAccept over it
+  is held (`preaccept_deadline_contention_window`).
+- `Y` is half the largest round trip measured at start-up
+  (`ComputeClosestPeers`), at most 200 ms. A PreAccept is released at
+  `min(t0 + Y, arrival + 200 ms)` (`preaccept_deadline_max_penalty`), and
+  only after every held PreAccept with a lower `t0`.
+- The option is `accordDeadline` (`-accordDeadline`): `on` (the default),
+  `off`, or a fixed `Y` such as `120ms`. Every 10 s, the replica logs what it
+  held.
+- Holding reorders the messages of one coordinator: a transaction decided
+  without this replica may be executed and forgotten before its PreAccept is
+  released. The PreAccept is then dropped.
+
+On the contended counter test with `Y` = 20 ms (5 replicas), the slow path
+falls from about 113 of 601 transactions to 21.
 
 ## Implementation notes
 
@@ -243,6 +273,8 @@ Choices the pseudocode leaves open, or that the tests showed necessary:
   single commands, malformed transactions, on two shards.
 - `TestCounters`: concurrent guarded increments of hot counters on one and
   two shards. Every increment counts once, no value is returned twice.
+- `TestDeadline`: `TestCounters` and `TestConcurrentTxns` with
+  deadline-ordered delivery (`Y` = 20 ms); some PreAccepts must be held.
 - `TestConcurrentTxns`: random transactions. The replicas of a shard write
   each key in the same order, which is that of the timestamps; every read
   returns the latest write in timestamp order; timestamps and real time are

@@ -72,7 +72,7 @@ func runReplica(c *config.Config, logger *dlog.Logger) {
 			log.Fatal(err)
 		}
 		size := c.ShardSize(len(nodeList))
-		log.Printf("Accord replica %d: shard %d of %d (%d replicas per shard), optimisation %q", replicaId, replicaId/size, shards, size, c.AccordOptimise)
+		log.Printf("Accord replica %d: shard %d of %d (%d replicas per shard), optimisation %q, deadline delivery %q", replicaId, replicaId/size, shards, size, c.AccordOptimise, c.AccordDeadline)
 		rep := accord.New(c.Alias, replicaId, nodeList, size, c, logger)
 		rpc.Register(rep)
 	case "epaxos":
