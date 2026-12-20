@@ -489,7 +489,9 @@ func txnOf(c *state.Command) (cmds []state.Command, txn bool) {
 			return nil, true
 		}
 		for i := range cmds {
-			if cmds[i].Op == state.NONE || cmds[i].Op == state.TXN {
+			// a GUARD (state/apply.go) makes writes depend on reads, which
+			// a one-shot transaction cannot do
+			if cmds[i].Op == state.NONE || cmds[i].Op >= state.TXN {
 				return nil, true
 			}
 		}

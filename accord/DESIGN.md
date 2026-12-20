@@ -1,0 +1,254 @@
+# A toy Accord (Entente) in swiftpaxos: design
+
+`protocol: accord` will run the failure-free path of Entente, the protocol of
+Cassandra-Accord, next to Janus (`janus/`) and EPaxos (`epaxos/`) on the
+same code base: the same RPC layer, state machine, sharding and client. The
+aim is to compare the protocols themselves, without the costs of Cassandra's
+implementation.
+
+The specification is the OSDI'26 paper (`accord.pdf`), not CEP-15:
+Figure 14 (steady state, multi-partition, with the optimisation of §B.1 and
+the medium path) and Figure 12 (execution). Line numbers below refer to
+these figures. The Java implementation (`cassandra-accord`, `accord-core`)
+is used only to check the choices that the benchmarks depend on.
+
+## Scope
+
+Implemented: the steady state of Figure 14 at ballot 0, with its three paths
+(fast, medium, slow), the optimisation of §B.1 (switchable), multi-partition
+transactions, and the execution protocol of Figure 12.
+
+Left out, as in `janus/`:
+
+- recovery (Figures 13 and 15): no `Recover`, `TryRecover` or ballots
+  above 0, and no `Nop`. The fields `bal` and `abal` exist but stay at 0. A
+  crashed coordinator leaves its transactions blocked.
+- durability: no journal, nothing written to disk.
+- topology changes and epochs.
+- ephemeral reads (single-key read-only transactions, §6). The Calvin
+  benchmark has none.
+
+## Model
+
+- **Partitions and replicas.** The layout of `janus/shard.go`: replicas
+  `[s*k, (s+1)*k)` replicate shard `s`, a key lives in shard
+  `key mod #shards`. `R(S)` is the replicas of shard `S`, `Π(tx)` the
+  shards a transaction touches, `R_tx` their replicas. `n = k`,
+  `f = (k-1)/2`.
+- **Transactions.** A client sends a `TXN` command (a list of single-key
+  commands, `state.EncodeTxn`), as for Janus. Following §7 of the paper,
+  the coordinator computes the writes from the values read (Figure 12, line
+  104), so a write may depend on any value read. Two kinds are needed:
+  - plain commands: `GET`, `PUT`, and `INCR`, whose write the coordinator
+    computes as the value read plus the delta;
+  - a guard on the whole transaction: "write only if the sum of the
+    counters read is non-negative", for the Calvin benchmark's constraint
+    check. Janus cannot express it; this is the same check as
+    `checkAndIncrement` in YCSB.
+- **Conflicts.** Two transactions conflict if they access a common key and
+  one of them writes it.
+- **Identifiers and timestamps.** A timestamp is a pair (hybrid logical
+  clock, replica id), ordered lexicographically. `new_id` reads the clock
+  (line 3). "`max(...) + 1`" (line 11) increments the clock part, and the
+  proposal is then `max{id.t0, (t, p)}` (line 14).
+- **Coordinator.** The replica the client contacts is `initCoord(id)`, as in
+  `janus/`. For each shard `S`, `initPartitionCoord(id, S)` is the replica of
+  `S` nearest to it (itself if it replicates `S`). Reads (line 102) go to the
+  nearest replica of each shard.
+
+## Messages
+
+| Message | Lines | From → to | Content |
+| --- | --- | --- | --- |
+| `Submit` | 5–8 | coordinator → `initPartitionCoord(id, S)` (only with §B.1) | id, the commands of `S` |
+| `PreAccept` | 9–15 | → `R(S)` | id, the commands of `S`, `D0`, `isCoordFastParticipant` |
+| `PreAcceptOK` | 16–23 | → coordinator | id, proposed timestamp, dependencies, `isCoordFastParticipant` |
+| `FastAccept` / `FastAcceptOK` | 24–30 | coordinator ↔ `initPartitionCoords(id)` (only with §B.1) | id, dependencies |
+| `Accept` / `AcceptOK` | 31–40 | coordinator ↔ `R_tx` | ballot, id, timestamp, dependencies / dependencies at that timestamp |
+| `Commit` (+ `Stable`) | 41–49 | → `R_tx` | ballot, id, timestamp, dependencies, `dep+`, path |
+| `CommitOK` | 50–52 | → coordinator (slow path only) | ballot, id |
+| `Read` / `ReadOK` | 100–109 | coordinator ↔ a nearby replica of each `S` | id, keys / values |
+| `Apply` | 106, 110–113 | → `R_tx` | id, writes |
+| `Applied`, `Forget` | (not in the paper) | see "Dependency sets" | id |
+
+Each replica receives only the commands of its own shards, like Java with
+`send_minimal = MINIMAL`. When `Commit` and `Stable` go out together (the
+fast and medium paths), they are one message. Messages a replica sends to
+itself are handled at once, without the network.
+
+## Paths
+
+After `PreAcceptOK` from a quorum of `n − f` replicas of each shard
+(line 17), with `t` the largest timestamp proposed:
+
+- **Fast path** (1 round trip): a fast quorum `Qf` of `n − e` replicas of
+  each shard proposed `id.t0` (line 20). The coordinator sends
+  `Commit + Stable` with the union of the dependencies. With §B.1 it first
+  sends `FastAccept` to the shards' initial coordinators (lines 22–30). When
+  the coordinator replicates every shard of the transaction, that message is
+  local and costs nothing.
+- **Medium path** (2 round trips): `n − f` replicas proposed `id.t0` but not
+  `n − e`. `Accept`, then `Commit + Stable` with `dep+` (line 39).
+- **Slow path** (3 round trips): `Accept` at `t`, `Commit`, `CommitOK`, then
+  `Stable` (lines 40, 46, 50–52).
+
+**The size of the fast quorum.** It is set by `e`, which can be changed in
+the configuration:
+
+- Without §B.1, `e ≤ (n − f − 1)/2`. For `n = 5`, `e = 1`, so the fast
+  quorum is 4 of 5.
+- With §B.1, `e ≤ (n − f + 1)/2`. For `n = 5`, `e = 2`, so the fast quorum
+  is 3 of 5. The condition of line 20 then also holds per shard when the
+  shard's initial coordinator did not take part
+  (`isCoordFastParticipant = false`), with one extra matching reply.
+
+The Java code computes the same sizes: `Shard.fastQuorumSize`, 4 when
+unoptimised and 3 with the privileged coordinator with dependencies. It uses
+the optimisation only when the coordinating node replicates every key of the
+transaction (`TopologyCollector`), and otherwise falls back to 4. The paper
+instead extends §B.1 to every transaction through `Submit`. The toy offers
+both: `accordOptimise: none | local | all` (default `local`, as Java). To
+check: which quorum Cassandra-Accord used in our runs. In Java a transaction
+whose coordinator does not replicate all of its keys waits for 4 regions out
+of 5, but there is a second condition (`TopologyCollector.one`) not read yet.
+
+## Execution (Figure 12)
+
+Once `id` is stable at its coordinator:
+
+1. For each shard `S` of the transaction, `Read` goes to the nearest replica
+   of `S`. That replica answers once `id` is stable there, and once every
+   dependency in `dep ∪ dep+` is committed and, if its timestamp is lower,
+   executed (line 108).
+2. The coordinator computes the writes from the values read (`INCR`, the
+   guard), replies to the client, and sends `Apply(id, writes)` to `R_tx`
+   (lines 104–106). The client thus gets its reply after one more round trip
+   to the nearest replica of each shard.
+3. A replica applies `Apply` under the same condition (line 111), and marks
+   `id` executed. Transactions blocked on `id` are then re-examined.
+
+Execution has no strongly connected components to compute, unlike Janus:
+dependencies with a higher timestamp are not waited for. Each transaction
+keeps a counter of the dependencies it still waits for, and each transaction
+a list of those waiting for it. This makes execution incremental, as in
+`janus/` (`waiters`).
+
+## Dependency sets
+
+The paper keeps every conflicting transaction with a lower initial timestamp
+as a dependency (lines 12, 36). Unbounded, these sets grow with the run: at
+CI 0.01 (100 hot keys per shard, about 10 accesses per second each), a hot
+key would have about 900 entries after 90 s, and every transaction would
+carry them. The Java implementation prunes them through durability
+(`RedundantBefore`, sync points).
+
+Janus's pruning ("a committed write covers its dependencies") relies on the
+transitivity of EPaxos-style dependencies. It does not hold here: a
+transaction does not wait for a dependency that ends up with a higher
+timestamp, and so does not inherit that dependency's own dependencies.
+
+The toy prunes a transaction once **every replica of its shards has executed
+it**:
+
+- each replica sends `Applied(id)` to the coordinator after applying it;
+- once the coordinator has `Applied` from all of `R_tx`, it sends
+  `Forget(id)` to `R_tx`, in batches every 10 ms;
+- on `Forget`, a replica removes `id` from the conflict lists of its keys.
+
+This is safe for execution: a later transaction can only be executed after
+`id` at every replica, because each one has already executed `id`. It is not
+safe for recovery, which the toy leaves out. Each key also keeps the largest
+committed timestamp seen, which is never pruned, so that line 11 still
+orders later transactions after forgotten ones. The cost is one `Applied`
+per replica per transaction and one batched `Forget`, about what Java spends
+on durability.
+
+## State per replica
+
+- per transaction: phase (`initial`, `preaccepted`, `fastaccepted`,
+  `accepted`, `committed`, `stable`, `executed`), `ts`, `dep`, `dep+`, the
+  local commands, `D0`, `isCoordFastParticipant`, `bal = abal = 0`, the
+  count and list of waits for execution;
+- per key: the conflicting transactions not yet forgotten, with `t0`, the
+  current timestamp and whether they write; the largest timestamp seen;
+- at the coordinator: the replies per shard, the path, the values read, the
+  `Applied` received.
+
+## Integration and validation
+
+1. Package `accord/` with `wire.go` (messages, encoding as in `janus/wire.go`),
+   `accord.go`, `accord_test.go`. `protocol: accord` in the configuration,
+   with `replicasPerShard` as for Janus.
+2. Unit tests on a simulated network, as `janus_test.go`: each path, the
+   multi-shard case, the execution order under conflicts, and a check that
+   concurrent increments leave every counter at its number of increments.
+3. YCSB: `SwiftPaxosClient` gains the guard (`checkAndIncrement`), and
+   `calvin_ubench.sh` a protocol `swiftpaxos-accord` (`protocols.csv`).
+4. A local run with simulated latencies (`latency_simulation`), against
+   Janus, before any cloud run. Then check the share of fast, medium and slow
+   paths against Cassandra-Accord.
+
+## Decisions
+
+- The optimisation of §B.1 is implemented both ways: `accordOptimise: local`
+  (the default, as Java), `all` (as the paper) and `none`. The option is
+  `accordOptimise` in the configuration file, or the flag `-accordOptimise`.
+- Dependencies are pruned once a transaction is executed everywhere, as
+  above.
+- The package and the protocol are named `accord`; Entente is the paper's
+  name.
+
+## Implementation notes
+
+Choices the pseudocode leaves open, or that the tests showed necessary:
+
+- **Unique timestamps.** Every timestamp a replica produces, initial or
+  proposed (line 11), comes from one clock that never returns the same value
+  twice (`uniqueAtLeast`, as `Node.uniqueNow` in Java). A first version
+  proposed `(max + 1, replica)` without advancing the clock: a replica could
+  then propose for one transaction the timestamp it later gave another as
+  t0. Two conflicting transactions with equal timestamps wait for neither,
+  and the counter test lost increments.
+- **Line 11** proposes t0 if every conflicting timestamp is lower, and
+  otherwise a fresh timestamp above the highest one. The clock also moves
+  past every timestamp received (hybrid logical clock).
+- **The quorum of lines 17–19.** When the fast path fails, the coordinator
+  uses the replies that proposed t0 if they form a slow quorum of each shard
+  (with the shard's initial coordinator among them, with §B.1): the
+  transaction then takes the medium path. Otherwise it uses every reply, and
+  the slow path. Using every reply always gave the slow path. With §B.1 and
+  `n = 5`, the fast quorum (3) is the slow quorum, so there is no medium path.
+- **Dependencies per shard.** Each shard's replicas get only the
+  dependencies its own replicas computed (on its keys), so every dependency
+  a replica waits for has a Commit coming to it.
+- **Accept and Commit carry the shard's commands**, for a replica whose
+  PreAccept has not arrived (with §B.1, PreAccept and Accept come from
+  different replicas). Such a replica accepts as well. This replaces the
+  guards on the phase (lines 32, 42), which only matter for recovery.
+- **Reads.** A shard whose commands read nothing (only `PUT`, `DELETE`)
+  gets no `Read`. `GET`, `INCR` and `UPDATE` read their key.
+- **Not supported:** `SCAN` (a transaction with one is answered with no
+  results).
+- **The guard** (`state.GUARD`, `state.Guard(column)`) is a pseudo-command
+  of the transaction. Janus rejects a transaction that contains one.
+- **Forgetting.** `Forget` batches go to every replica every 10 ms. Forgotten
+  identifiers are kept for 15 to 30 s, for the dependencies still in flight.
+
+## Tests
+
+`go test ./accord` (about 30 s), in the three modes of `accordOptimise`:
+
+- `TestFastQuorum`: the fast quorum sizes of Java for n = 1, 3, 5, 7.
+- `TestTxnsBasic`: reads, writes, the column model, deletes, the guard,
+  single commands, malformed transactions, on two shards.
+- `TestCounters`: concurrent guarded increments of hot counters on one and
+  two shards. Every increment counts once, no value is returned twice.
+- `TestConcurrentTxns`: random transactions. The replicas of a shard write
+  each key in the same order, which is that of the timestamps; every read
+  returns the latest write in timestamp order; timestamps and real time are
+  acyclic (strict serializability); every transaction is forgotten in the
+  end.
+
+All three paths occur in these tests. `go test -race` reports races only in
+the test harness and in `replica/replica.go`'s connection set-up, as for
+Janus: the protocol state is only touched by the replica's event loop.

@@ -151,6 +151,20 @@ The other protocols are not transactional: the commands of a
 transaction are then executed one after the other, each one atomically, as the YCSB driver does by default.
 The Java bindings (`bindings/java`) expose the same interface (`SwiftPaxos.execute`).
 
+Accord
+------
+
+`protocol: accord` runs the failure-free path of Accord, the protocol of Cassandra-Accord (called Entente in its
+OSDI'26 paper), over the same sharded store as Janus (`replicasPerShard`, layout and transactions as described above).
+A transaction is pre-accepted with a timestamp, commits on the fast path (a fast quorum of each shard agreed on the
+initial timestamp), the medium path or the slow path, and is executed in timestamp order: the coordinator reads the
+keys of the transaction from a nearby replica of each shard, computes its writes, answers the client and sends the
+writes to every replica. Writes may thus depend on reads: a transaction may carry a guard (`state.Guard`), as the
+constraint of the Calvin micro-benchmark. `accordOptimise` (configuration, or `-accordOptimise`) selects the fast-path
+optimisation of the paper's §B.1: `local` (default, as the Java implementation: only when the coordinator replicates
+every key of the transaction), `all` or `none`. Recovery, durability and reconfiguration are not implemented.
+See [accord/DESIGN.md](accord/DESIGN.md).
+
 Flint
 -----
 

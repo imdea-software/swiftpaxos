@@ -202,7 +202,7 @@ func (r *Replica) ConnectToPeersNoListeners() {
 func (r *Replica) WaitForClientConnections() {
 	r.Println("Waiting for client connections")
 
-	for !r.Shutdown {
+	for !r.Shutdown && r.Listener != nil {
 		conn, err := r.Listener.Accept()
 		if err != nil {
 			r.Println("Accept error:", err)

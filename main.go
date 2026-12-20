@@ -32,6 +32,7 @@ var (
 	leaderAddr   = flag.String("leader", "", "`Address` of the leader")
 	addr         = flag.String("addr", "", "IP addr to use for a replica (override the configuration file)") // FIXME
 	shardSize    = flag.Int("replicasPerShard", 0, "Number of replicas per shard, for sharded protocols such as Janus (override the configuration file)")
+	accordOpt    = flag.String("accordOptimise", "", "Accord: fast-path optimisation of §B.1, none, local or all (override the configuration file)")
 )
 
 func main() {
@@ -53,6 +54,9 @@ func main() {
 	}
 	if *shardSize != 0 {
 		c.ReplicasPerShard = *shardSize
+	}
+	if *accordOpt != "" {
+		c.AccordOptimise = *accordOpt
 	}
 	defs.LatencyConf = *latency
 
@@ -155,7 +159,7 @@ func runSingleClient(c *config.Config, i int, verbose bool) {
 	case "epaxos":
 		c.Leaderless = true
 		c.Fast = false
-	case "janus":
+	case "janus", "accord":
 		c.Leaderless = true
 		c.Fast = false
 	case "paxos":
@@ -173,7 +177,7 @@ func runSingleClient(c *config.Config, i int, verbose bool) {
 	if err := b.Connect(); err != nil {
 		log.Fatal(err)
 	}
-	if p := strings.ToLower(c.Protocol); p == "janus" {
+	if p := strings.ToLower(c.Protocol); p == "janus" || p == "accord" {
 		b.WaitReplies(b.ClosestId)
 		b.LoopTxn(c.TxnSize)
 	} else if p == "swiftpaxos" {

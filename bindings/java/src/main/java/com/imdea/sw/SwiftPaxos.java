@@ -170,7 +170,7 @@ public final class SwiftPaxos {
     /** An operation of a one-shot transaction, on a single key. */
     public static final class Op {
         // operation codes of the state machine (state/state.go)
-        private static final byte PUT = 1, GET = 2, SCAN = 3, UPDATE = 4, INCR = 5, DELETE = 6;
+        private static final byte PUT = 1, GET = 2, SCAN = 3, UPDATE = 4, INCR = 5, DELETE = 6, GUARD = 8;
 
         final byte code;
         final long key;
@@ -211,6 +211,15 @@ public final class SwiftPaxos {
         /** Removes key. */
         public static Op delete(long key) {
             return new Op(DELETE, key, null);
+        }
+
+        /**
+         * A guard on the whole transaction (Accord only): it writes only if the sum of the counter column over the
+         * records of its incr operations, read before the transaction, is non-negative. Otherwise it writes nothing,
+         * and each incr returns the current value of its counter. Other protocols ignore it.
+         */
+        public static Op guard(String column) {
+            return new Op(GUARD, 0, column.getBytes(StandardCharsets.UTF_8));
         }
     }
 

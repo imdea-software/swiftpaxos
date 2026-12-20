@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/imdea-software/swiftpaxos/accord"
 	"github.com/imdea-software/swiftpaxos/config"
 	"github.com/imdea-software/swiftpaxos/curp"
 	"github.com/imdea-software/swiftpaxos/dlog"
@@ -64,6 +65,15 @@ func runReplica(c *config.Config, logger *dlog.Logger) {
 		size := c.ShardSize(len(nodeList))
 		log.Printf("Janus replica %d: shard %d of %d (%d replicas per shard)", replicaId, replicaId/size, shards, size)
 		rep := janus.New(c.Alias, replicaId, nodeList, size, c, logger)
+		rpc.Register(rep)
+	case "accord":
+		shards, err := c.NumShards(len(nodeList))
+		if err != nil {
+			log.Fatal(err)
+		}
+		size := c.ShardSize(len(nodeList))
+		log.Printf("Accord replica %d: shard %d of %d (%d replicas per shard), optimisation %q", replicaId, replicaId/size, shards, size, c.AccordOptimise)
+		rep := accord.New(c.Alias, replicaId, nodeList, size, c, logger)
 		rpc.Register(rep)
 	case "epaxos":
 		rep := epaxos.New(c.Alias, replicaId, nodeList, !c.Noop, false, false, 0, false, f, c, logger)

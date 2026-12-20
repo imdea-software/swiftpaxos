@@ -69,6 +69,10 @@ func (c *BufferClient) Execute(txn []state.Command) ([]state.Value, error) {
 	}
 	vals := make([]state.Value, len(txn))
 	for i := range txn {
+		if txn[i].Op == state.GUARD { // only transactional protocols evaluate it
+			vals[i] = state.NIL()
+			continue
+		}
 		c.SendCommand(txn[i])
 		vals[i] = (<-c.Reply).Val
 	}

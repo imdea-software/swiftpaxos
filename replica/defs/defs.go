@@ -42,7 +42,8 @@ type GetReplicaListReply struct {
 // IsTransactional tells whether a protocol executes one-shot transactions
 // (TXN commands) atomically.
 func IsTransactional(protocol string) bool {
-	return strings.ToLower(protocol) == "janus"
+	p := strings.ToLower(protocol)
+	return p == "janus" || p == "accord"
 }
 
 // replica and client definitions

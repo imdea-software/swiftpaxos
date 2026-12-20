@@ -82,6 +82,9 @@ type Config struct {
 	ReplicasPerShard int
 	// number of operations per transaction (janus clients)
 	TxnSize int
+	// Accord: use of the fast-path optimisation of §B.1 (none, local or all;
+	// empty: local, as the Java implementation)
+	AccordOptimise string
 	// replicas send replies directly to clients
 	Fast bool
 	// address of the leader or nil
@@ -226,6 +229,9 @@ func Read(filename, alias string) (*Config, error) {
 				ok = true
 			case "replicaspershard":
 				c.ReplicasPerShard, err = expectInt(words)
+				ok = true
+			case "accordoptimise":
+				c.AccordOptimise, err = expectString(words)
 				ok = true
 			case "optread":
 				c.Optread, err = expectBool(words)
