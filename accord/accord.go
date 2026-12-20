@@ -230,7 +230,10 @@ type Replica struct {
 
 	fast, medium, slow int
 	executed           int
-	live               atomic.Int64 // transactions known (read by the tests)
+	// time the event loop spent handling messages since the last report
+	busy       time.Duration
+	lastReport time.Time
+	live       atomic.Int64 // transactions known (read by the tests)
 }
 
 // New creates an Accord replica. shardSize is the number of replicas per shard
@@ -312,14 +315,20 @@ func (r *Replica) run() {
 			r.msgs <- tickMsg{}
 		}
 	}()
+	r.lastReport = time.Now()
 	for !r.Shutdown {
 		select {
 		case m := <-r.ProposeChan:
+			s := time.Now()
 			r.handlePropose(m)
+			r.drain()
+			r.busy += time.Since(s)
 		case m := <-r.msgs:
+			s := time.Now()
 			r.dispatch(m)
+			r.drain()
+			r.busy += time.Since(s)
 		}
-		r.drain()
 	}
 }
 
@@ -1276,6 +1285,13 @@ func (r *Replica) handleForget(m *Forget) {
 
 func (r *Replica) onTick() {
 	r.ticks++
+	// every 10 s, the share of the time the event loop was busy (it runs on
+	// one core: near 100%, it limits the throughput)
+	if el := time.Since(r.lastReport); el >= 10*time.Second {
+		r.Printf("accord: event loop busy %.0f%%, %d transactions live, %d coordinated",
+			100*r.busy.Seconds()/el.Seconds(), len(r.txns), len(r.coords))
+		r.busy, r.lastReport = 0, time.Now()
+	}
 	if len(r.forget) > 0 {
 		f := &Forget{Ids: r.forget}
 		r.forget = nil
