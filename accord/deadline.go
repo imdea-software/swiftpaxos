@@ -240,3 +240,35 @@ func (r *Replica) deadlineReport() string {
 	return fmt.Sprintf("; PreAccepts: %d not contended, %d held (mean %v), %d already due, %d held now, released %d at their deadline and %d after %v",
 		s.quiet, s.assigned, mean.Round(time.Millisecond), s.due, len(r.held), s.byDeadline, s.byArrival, deadlineMaxPenalty)
 }
+
+// readStats measures how long Reads wait at a replica, by what blocked them
+// (logged with the event loop's load).
+type readStats struct {
+	n    [4]int           // by blocked: none, uncommitted only, unexecuted only, both
+	wait [4]time.Duration // their total wait
+}
+
+func (s *readStats) note(x *txn) {
+	k := 0
+	if x.blockedUncommitted {
+		k |= 1
+	}
+	if x.blockedUnexecuted {
+		k |= 2
+	}
+	s.n[k]++
+	s.wait[k] += time.Since(x.readAt)
+}
+
+func (s *readStats) report() string {
+	mean := func(k int) time.Duration {
+		if s.n[k] == 0 {
+			return 0
+		}
+		return (s.wait[k] / time.Duration(s.n[k])).Round(time.Millisecond)
+	}
+	out := fmt.Sprintf("; reads: %d unblocked (mean wait %v), %d blocked by uncommitted deps (%v), %d by lower unexecuted (%v), %d by both (%v)",
+		s.n[0], mean(0), s.n[1], mean(1), s.n[2], mean(2), s.n[3], mean(3))
+	*s = readStats{}
+	return out
+}

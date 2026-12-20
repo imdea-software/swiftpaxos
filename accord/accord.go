@@ -134,6 +134,11 @@ type txn struct {
 	waiters   []*txn
 
 	mark uint64 // visit stamp of conflict scans
+
+	// diagnostics of the reads: arrival of the first Read, and what blocked it
+	readAt             time.Time
+	blockedUncommitted bool // by a dependency not yet committed
+	blockedUnexecuted  bool // by one with a lower timestamp, not yet executed
 }
 
 // kent is an entry of the conflict list of a key.
@@ -244,6 +249,7 @@ type Replica struct {
 	heldKeys    map[state.Key]int
 	wakeAt      time.Time
 	dl          deadlineStats
+	rd          readStats
 	heldTotal   int // PreAccepts held (read by the tests)
 }
 
@@ -1190,6 +1196,9 @@ func (r *Replica) handleStable(m *Stable) {
 // handleRead: lines 107-109 (answered by progress, once possible).
 func (r *Replica) handleRead(m *Read) {
 	x := r.get(m.Id)
+	if x.readAt.IsZero() {
+		x.readAt = time.Now()
+	}
 	x.readers = append(x.readers, m.From)
 	r.ready = append(r.ready, x)
 }
@@ -1223,9 +1232,15 @@ func (r *Replica) blocker(x *txn) *txn {
 		if d != x.id && !r.forgotten(d) {
 			y := r.get(d)
 			if y.phase < COMMITTED {
+				if len(x.readers) > 0 {
+					x.blockedUncommitted = true
+				}
 				return y
 			}
 			if y.ts.Less(x.ts) && !y.executed {
+				if len(x.readers) > 0 {
+					x.blockedUnexecuted = true
+				}
 				return y
 			}
 		}
@@ -1244,6 +1259,9 @@ func (r *Replica) progress(x *txn) {
 		x.waitingOn = b
 		b.waiters = append(b.waiters, x)
 		return
+	}
+	if len(x.readers) > 0 {
+		r.rd.note(x)
 	}
 	for _, from := range x.readers {
 		var vals []KV
@@ -1321,7 +1339,7 @@ func (r *Replica) onTick() {
 	// one core: near 100%, it limits the throughput)
 	if el := time.Since(r.lastReport); el >= 10*time.Second {
 		r.Printf("accord: event loop busy %.0f%%, %d transactions live, %d coordinated%s",
-			100*r.busy.Seconds()/el.Seconds(), len(r.txns), len(r.coords), r.deadlineReport())
+			100*r.busy.Seconds()/el.Seconds(), len(r.txns), len(r.coords), r.deadlineReport()+r.rd.report())
 		r.busy, r.lastReport = 0, time.Now()
 	}
 	if len(r.forget) > 0 {
