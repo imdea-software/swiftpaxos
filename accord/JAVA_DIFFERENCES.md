@@ -23,7 +23,8 @@ Versions compared:
   `link_latency_probe_interval: 1s` and
   `preaccept_deadline_penalty: LinkLatencyPreAcceptPenalty`. It does not set
   `permit_fast_path`, so every fast path is permitted.
-- Go: branch `accord` at bba26e7.
+- Go: branch `accord` at bba26e7; entry 4 since backlog execution
+  (`backlog.go`).
 - Benchmark: the Calvin micro-benchmark of cassandra-evaluation
   (`calvin_ubench.sh`): 10 records per transaction, 10% of them on two
   partitions, 3 partitions per region, 5 regions.
@@ -35,7 +36,7 @@ Versions compared:
 | 1 | Privileged-coordinator fast path (§B.1) | to fix |
 | 2 | Which replica coordinates (client routing) | to fix (option exists, off by default) |
 | 3 | Execution at the replicas | same for Calvin |
-| 4 | Who executes a contended transaction (backlog execution) | to fix |
+| 4 | Who executes a contended transaction (backlog execution) | same idea, simpler rule (`backlog.go`, on by default) |
 | 5 | Which replica a coordinator reads from | same rule, static in Go |
 | 6 | Deadline-ordered delivery of PreAccepts | same rule, static in Go |
 | 7 | Threads and CPU | intended |
@@ -128,7 +129,7 @@ turns `SET f += 1` into an automatic read (`TransactionStatement`).
 **Go.** Always at the coordinator (Figure 12 of the paper): it reads each
 shard at one replica, computes the writes and sends `Apply`.
 
-## 4. Who executes a contended transaction (backlog execution) — to fix
+## 4. Who executes a contended transaction (backlog execution) — same idea, simpler rule
 
 **Java.** The image turns on backlog execution:
 
@@ -144,38 +145,75 @@ relay_remote_apply: true
 `local/cfk/ExecuteTxnBacklog`; the default in accord-core is `ON_RECOVERY`).
 A designated replica of a transaction's home key executes it on behalf of its
 original coordinator once it is ready to execute, if that coordinator is not
-nearby. Having executed a transaction, it also takes over the transactions
-queued behind it on its other keys, so a key's chain of conflicting
-transactions executes in one region and the coordinators delegate to it.
-Multi-key transactions are included. With `relay_remote_apply`, it sends one
-Apply per remote region, which that region's designated replica relays. The
-executing replica still reads, computes the writes and sends Apply, as a
-coordinator does, so this works for any transaction, including ones whose
-writes depend on reads elsewhere (the invariant check).
+nearby. With `follow`, every replica records for each key the replica that
+executed the latest transaction there (its chain). A coordinator whose read
+must wait learns from the replies where the chains of its keys execute
+(`WaitingWithOwners`, for chains active in the last second), picks one data
+centre by `PRECEDENCE` (Cassandra gives no `executionPreference`, so the one
+with the lowest node id), and delegates the transaction to the designated
+replica there (`BacklogDelegate`), unless that is its own data centre. Where
+chains meet, they settle in the preferred data centre, so under contention
+they tend to gather there. Multi-key transactions are included. With
+`relay_remote_apply`, it sends one Apply per remote region, which that
+region's designated replica relays. The executing replica reads, computes
+the writes and sends Apply, as a coordinator does, so this works for any
+transaction, including ones whose writes depend on reads elsewhere (the
+invariant check).
 
-**Go.** Each transaction is executed by its own coordinator (Figure 12). On a
-hot record, a transaction's read waits for the previous transaction's writes,
-which its coordinator sent only once its own reads were back. Consecutive
-transactions on a hot record usually come from coordinators in different
-regions, so each one costs a one-way delay between two regions, about 73 ms
-on average. The coordinator also waits for every shard's reads before it
-sends any write, which ties together the queues of the hot records of a
-two-partition transaction.
+**Go (`backlog.go`).** Each key has a designated replica: by default the
+replica at position 0 of its shard (on AWS, the position of a replica in its
+shard is its region, and position 0 is Singapore), so every contended chain
+executes in one data centre, which is where Java's chains settle. The
+coordinator reads from nearby replicas as before; a replica that must wait
+answers `ReadWait` with the transaction's key that has the most transactions
+queued before it, and their number. If one shard has at least 2 queued, the
+coordinator delegates the transaction (`Delegate`, with the values already
+read) to that key's designated replica, unless it is nearby (round trip
+below 10 ms). The designated replica reads the other shards near it,
+computes the writes, sends Apply, and returns the reply (`Result`). Options:
+`accordBacklog` = a position, `hash` (designated replica chosen by hashing
+the key, like Java's `HASHED`), or `off`.
 
-**Effect.** At ci = 0.01 (300 hot records), Go levels off at about 2,000
-tx/s from 256 clients per site (2,218 at 2,048), with its event loops 3–7%
-busy and reads waiting 1.6–2 s for earlier transactions on their hot record.
-Java reaches 5,167 tx/s. A simulation of execution at the coordinator gives
-Go's ceiling, between 2,000 and 2,500 tx/s, and near 4,000 without
-two-partition transactions (cassandra-evaluation,
-`results/aws_20261220_goaccord2/chain_sim.py`). Backlog execution replaces
-the 73 ms per transaction by a delay within one region, which explains how
-Java gets past both bounds.
+**Remaining differences.**
 
-**Fix.** Implement backlog execution: a designated replica per key (for
-instance the replica of the key's shard in one fixed region) executes the
-transactions queued on it. It keeps execution at a coordinator, so it does
-not change the guarantees.
+- The data centre is fixed by configuration, not learnt from the chains
+  (`follow`). Java moves a chain only when a delegated executor runs it; Go
+  sends every contended transaction to the fixed data centre at once.
+- Java delegates whenever a read must wait; Go only behind a queue of at
+  least 2. Behind a single transaction, the trip to the designated replica
+  costs more than it saves: with a threshold of 1, the simulation below
+  delegated 6% of the transactions at ci = 0.0001, and Singapore's p99 rose
+  from 662 to 881 ms.
+- No claims (`BacklogClaim`), no lingering, no `relay_remote_apply`, and no
+  fallback if the designated replica fails (as for recovery, entry 9).
+
+**Effect.** Before, each transaction was executed by its own coordinator
+(Figure 12). On a hot record, consecutive transactions usually came from
+different regions, so each step of the chain cost a one-way delay between
+two regions, about 73 ms on average, and the coordinator waited for every
+shard's reads before writing, which tied the chains of two-partition
+transactions together. On AWS at ci = 0.01 (300 hot records), Go levelled
+off at about 2,000 tx/s (2,218 at 2,048 clients per site), against 5,167 for
+Java.
+
+The in-process simulation of the AWS deployment (`wan_test.go`: 15
+replicas, the one-way delays of the model between them, closed-loop Calvin
+clients, client routing, 20 s measured) gives at ci = 0.01:
+
+| Clients per site | off | hash | position 0 (Singapore) | position 2 (Ashburn) |
+|---|---|---|---|---|
+| 200 | 1,595 | 1,963 | | 2,154 (threshold 1) |
+| 400 | 1,660 | 2,907 | 3,138 (threshold 1) | 3,313 |
+| 800 | 1,572 | 2,953 | 5,301 (threshold 1) | 5,693 |
+
+At 800 clients the test uses the 12 cores of the machine, so the fixed
+positions are lower bounds. `hash` levels off near 3,000 tx/s: a
+two-partition transaction whose hot records are designated in two different
+regions costs their chains two one-way delays. Without routing, at 800
+clients per site: 1,615 (off), 5,060 (position 0), 5,749 (position 2). At
+ci = 0.0001 (200 clients per site) backlog execution costs nothing: 5,213
+tx/s off, 5,200 at position 2, same latencies. The off column matches AWS
+(1,621 tx/s at 256 clients per site with routing).
 
 ## 5. Which replica a coordinator reads from — same rule, static in Go
 

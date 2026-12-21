@@ -70,6 +70,7 @@ Left out, as in `janus/`:
 | `Read` / `ReadOK` | 100–109 | coordinator ↔ a nearby replica of each `S` | id, keys / values |
 | `Apply` | 106, 110–113 | → `R_tx` | id, writes |
 | `Applied`, `Forget` | (not in the paper) | see "Dependency sets" | id |
+| `ReadWait`, `Delegate`, `Result` | (not in the paper) | see "Backlog execution" | id, key, queue / transaction, values read / reply |
 
 Each replica receives only the commands of its own shards, like Java with
 `send_minimal = MINIMAL`. When `Commit` and `Stable` go out together (the
@@ -125,6 +126,10 @@ Once `id` is stable at its coordinator:
    to the nearest replica of each shard.
 3. A replica applies `Apply` under the same condition (line 111), and marks
    `id` executed. Transactions blocked on `id` are then re-examined.
+
+With backlog execution (below, on by default), the coordinator of a
+transaction whose read must wait behind others hands steps 1 and 2 over to
+the designated replica of the contended key.
 
 Execution has no strongly connected components to compute, unlike Janus:
 dependencies with a higher timestamp are not waited for. Each transaction
@@ -199,6 +204,8 @@ on durability.
   name.
 - Deadline-ordered delivery of contended PreAccepts is implemented, as in
   the Cassandra image (below), and on by default.
+- Backlog execution is implemented, as in the Cassandra image (below), and
+  on by default, with the designated replicas at position 0.
 
 ## Differences with the Java implementation
 
@@ -232,6 +239,67 @@ it:
 
 On the contended counter test with `Y` = 20 ms (5 replicas), the slow path
 falls from about 113 of 601 transactions to 21.
+
+## Backlog execution (backlog.go)
+
+Executing each transaction at its coordinator makes the transactions of a
+hot key a chain across regions: a transaction reads the key once the
+previous one's writes reached the replica it reads from, and its coordinator
+sent them only after its own reads, usually from another region. Each step
+costs a one-way delay between two regions (about 73 ms on AWS), which bounds
+the throughput of a hot key; the coordinator also waits for every shard's
+reads, which ties the chains of two-partition transactions together. On AWS
+at ci = 0.01 this held Go at about 2,000 tx/s.
+
+The Cassandra image executes contended transactions at a designated replica
+(`coordinator_backlog_execution: DESIGNATED`, with `follow` and `PRECEDENCE`;
+accord-core `local/cfk/ExecuteTxnBacklog`), so that a key's chain stays in
+one region. The Go version:
+
+- Each key has a designated replica, one of its shard's: the one at position
+  `accordBacklog` in the shard (default 0), or with `hash`, one chosen by
+  hashing the key. On AWS the position of a replica in its shard is its
+  region (`cluster.sh` starts the replicas shard by shard, region by
+  region), so a position designates one region for every contended chain:
+  where Java's chains settle (the region of the lowest node id, as Cassandra
+  gives no `executionPreference`).
+- The coordinator of a stable transaction reads from nearby replicas as
+  before, with `Read.Notify`. A replica that must wait answers `ReadWait`:
+  the transaction's key with the most conflicting transactions queued before
+  it there (not executed, with a lower timestamp, or not committed with a
+  lower initial timestamp), and their number.
+- Once every shard has answered or said it waits, if one has at least 2
+  queued (`backlogMinDepth`), the coordinator sends `Delegate` (the commands,
+  the values already read) to the designated replica of the smallest such
+  key, unless it is nearby (smallest round trip below 10 ms, measured at
+  start-up). Otherwise it executes the transaction itself. Behind a single
+  transaction, the trip to the designated replica costs more than it saves.
+- The designated replica reads the other shards from replicas near it (its
+  own region), computes the writes as a coordinator does, sends `Apply` to
+  every replica, and `Result` (the reply) to the coordinator, which answers
+  the client. `Applied` still goes to the coordinator, which may receive it
+  before `Result`, and which forgets the transaction as before.
+
+When the designated replica replicates the key it executes, it reads it from
+itself: once it applies a transaction, the next one on the key is read,
+executed and applied in the same pass of its event loop. Every replica of a
+shard returns the same values for a transaction (it answers once the
+transactions before it are executed), so the values the coordinator already
+read, and the execution at another replica, do not change the guarantees.
+The coordinator's own reads, still pending, are answered later and ignored.
+
+Not implemented: following the chains (Java learns where each key's chain
+executes, Go fixes the region), claims, relaying Apply per region, and a
+fallback if the designated replica fails. Every 10 s the replica logs the
+transactions it delegated and those it executed for others.
+
+Effect, in the simulation of the AWS deployment (`wan_test.go`, ci = 0.01,
+800 clients per site): 1,572 tx/s off, 2,953 with `hash`, 5,301 at position
+0 (Singapore) and 5,693 at position 2 (Ashburn), the latter two using the
+12 cores of the machine. `hash` levels off near 3,000 tx/s: two-partition
+transactions whose hot keys are designated in two regions cost their chains
+two one-way delays. At ci = 0.0001 it costs nothing. Details in
+`JAVA_DIFFERENCES.md`, entry 4.
 
 ## Implementation notes
 
@@ -288,7 +356,7 @@ Choices the pseudocode leaves open, or that the tests showed necessary:
 
 ## Tests
 
-`go test ./accord` (about 30 s), in the three modes of `accordOptimise`:
+`go test ./accord` (about 60 s), in the three modes of `accordOptimise`:
 
 - `TestFastQuorum`: the fast quorum sizes of Java for n = 1, 3, 5, 7.
 - `TestTxnsBasic`: reads, writes, the column model, deletes, the guard,
@@ -302,6 +370,15 @@ Choices the pseudocode leaves open, or that the tests showed necessary:
   returns the latest write in timestamp order; timestamps and real time are
   acyclic (strict serializability); every transaction is forgotten in the
   end.
+- `TestBacklog`: `TestCounters` and `TestConcurrentTxns` with backlog
+  execution off, by hash and at position 1 (the other tests use the default,
+  position 0); transactions must be delegated (none when off).
+- `TestWAN` (skipped unless `ACCORD_WAN` is set): the Calvin micro-benchmark
+  on the AWS deployment simulated in one process (`linkDelay` delays each
+  message by the one-way latency between the regions of its replicas).
+  For example `ACCORD_WAN=20 ACCORD_CLIENTS=800 ACCORD_BACKLOG=2 go test
+  ./accord -run TestWAN -v`. At ci = 0.01 and backlog off, it gives the
+  throughput measured on AWS.
 
 All three paths occur in these tests. `go test -race` reports races only in
 the test harness and in `replica/replica.go`'s connection set-up, as for

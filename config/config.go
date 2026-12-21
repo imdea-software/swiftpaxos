@@ -88,6 +88,10 @@ type Config struct {
 	// Accord: deadline-ordered delivery of contended PreAccepts (on, off, or
 	// a fixed one-way latency such as 120ms; empty: on, as the Java image)
 	AccordDeadline string
+	// Accord: backlog execution, i.e. the designated replicas that execute
+	// the transactions of contended keys (off, hash, or a position in the
+	// shards; empty: position 0, as the Java image)
+	AccordBacklog string
 	// replicas send replies directly to clients
 	Fast bool
 	// address of the leader or nil
@@ -238,6 +242,9 @@ func Read(filename, alias string) (*Config, error) {
 				ok = true
 			case "accorddeadline":
 				c.AccordDeadline, err = expectString(words)
+				ok = true
+			case "accordbacklog":
+				c.AccordBacklog, err = expectString(words)
 				ok = true
 			case "optread":
 				c.Optread, err = expectBool(words)

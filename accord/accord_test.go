@@ -31,7 +31,12 @@ type execRec struct {
 // measured at start-up, "on" amounts to off)
 var testDeadline = ""
 
-var portCounter int32 = 21000 + int32(os.Getpid()%2000)*10
+// the accordBacklog option of the test clusters
+var testBacklog = ""
+
+// below the ephemeral ports (32768 and up on Linux), which the connections of
+// earlier clusters may hold
+var portCounter int32 = 20000 + int32(os.Getpid()%1000)*10
 
 func startCluster(t *testing.T, n, shardSize int, opt string) ([]*Replica, []string, *sync.Mutex, map[int32][]execRec) {
 	closestPeers = false
@@ -65,7 +70,7 @@ func startCluster(t *testing.T, n, shardSize int, opt string) ([]*Replica, []str
 			}
 		}
 	})
-	conf := &config.Config{Proxy: &config.ProxyInfo{}, AccordOptimise: opt, AccordDeadline: testDeadline}
+	conf := &config.Config{Proxy: &config.ProxyInfo{}, AccordOptimise: opt, AccordDeadline: testDeadline, AccordBacklog: testBacklog}
 	var wg sync.WaitGroup
 	for i := 0; i < n; i++ {
 		wg.Add(1)
@@ -279,6 +284,48 @@ func TestDeadline(t *testing.T) {
 	}
 }
 
+// TestBacklog runs the contended tests without backlog execution
+// (backlog.go), and with designated replicas chosen by key and at a fixed
+// position (the other tests use the default, position 0). Without measured
+// round trips, only a replica itself is nearby, so the coordinators delegate
+// every transaction queued behind enough others, unless they are the
+// designated replica.
+func TestBacklog(t *testing.T) {
+	defer func() { testBacklog = "" }()
+	for _, b := range []string{"off", "hash", "1"} {
+		testBacklog = b
+		for _, cfg := range []struct{ n, shard int }{{5, 0}, {6, 3}} {
+			cfg := cfg
+			t.Run(fmt.Sprintf("%s_counters_n%d_shard%d", b, cfg.n, cfg.shard), func(t *testing.T) {
+				reps := testCounters(t, cfg.n, cfg.shard, "local")
+				checkDelegated(t, reps)
+			})
+			t.Run(fmt.Sprintf("%s_concurrent_n%d_shard%d", b, cfg.n, cfg.shard), func(t *testing.T) {
+				reps := testConcurrent(t, cfg.n, cfg.shard, "local", 16, 30)
+				checkDelegated(t, reps)
+			})
+		}
+	}
+}
+
+func checkDelegated(t *testing.T, reps []*Replica) {
+	deleg, execd := 0, 0
+	for _, r := range reps {
+		deleg += r.delegTotal
+		execd += r.execForTotal
+	}
+	t.Logf("%d transactions delegated, %d executed for others", deleg, execd)
+	if testBacklog == "off" {
+		if deleg != 0 || execd != 0 {
+			t.Errorf("backlog off: %d delegated, %d executed for others", deleg, execd)
+		}
+		return
+	}
+	if deleg == 0 || deleg != execd {
+		t.Errorf("%d delegated, %d executed for others", deleg, execd)
+	}
+}
+
 // testCounters: clients increment counters of a few keys concurrently; every
 // value is returned once, and the counters end up at the number of increments.
 func testCounters(t *testing.T, n, shard int, mode string) []*Replica {
@@ -384,7 +431,7 @@ func TestConcurrentTxns(t *testing.T) {
 // each GET returns the value of the conflicting write with the highest lower
 // timestamp; and the timestamp order of conflicting accesses, with the
 // real-time order, is acyclic (strict serializability).
-func testConcurrent(t *testing.T, n, shardSize int, mode string, clients, perCli int) {
+func testConcurrent(t *testing.T, n, shardSize int, mode string, clients, perCli int) []*Replica {
 	reps, addrs, mu, traces := startCluster(t, n, shardSize, mode)
 	lay := reps[0].lay
 	const keys = 6
@@ -420,7 +467,7 @@ func testConcurrent(t *testing.T, n, shardSize int, mode string, clients, perCli
 	}
 	wg.Wait()
 	if t.Failed() {
-		return
+		return reps
 	}
 	want := make(map[int32]int)
 	for _, os := range all {
@@ -555,6 +602,7 @@ func testConcurrent(t *testing.T, n, shardSize int, mode string, clients, perCli
 	}
 	logPaths(t, reps)
 	checkForgotten(t, reps)
+	return reps
 }
 
 // checkForgotten checks that the replicas eventually forget every transaction.

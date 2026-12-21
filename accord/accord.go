@@ -26,6 +26,10 @@
 //     conflicting transactions with a lower timestamp are executed there. It
 //     computes the writes, answers the client, and sends them to every
 //     replica (Apply).
+//   - Backlog execution (backlog.go): if a read must wait behind other
+//     transactions, the coordinator hands the execution over to the
+//     designated replica of the contended key, so that the transactions of a
+//     hot key are executed in one data centre.
 //
 // Transactions executed by every replica of their shards are forgotten: they
 // are removed from the conflict lists (DESIGN.md, "Dependency sets").
@@ -101,6 +105,8 @@ var (
 	execHook func(rep int32, id TxnId, ts Ts, cmds []state.Command, writes []KV)
 	// measure latencies to peers at startup, to pick the nearest replicas
 	closestPeers = true
+	// if set, the round trips to the peers, instead of measuring them
+	testRTT func(from, to int32) time.Duration
 )
 
 // access is a key accessed by a transaction on a shard.
@@ -128,6 +134,7 @@ type txn struct {
 	executed bool
 	apply    *Apply  // received, not yet applied
 	readers  []int32 // Read requests waiting
+	notify   []int32 // readers to tell if the Read must wait (backlog.go)
 	// execution: deps and depsPlus before next are satisfied
 	next      int
 	waitingOn *txn
@@ -173,6 +180,11 @@ type shardCoord struct {
 	depsPlus  []TxnId
 	read      bool
 	vals      []KV
+	// the replica read from must wait (backlog.go), and the key it named,
+	// with the number of transactions queued before
+	waited    bool
+	waitKey   state.Key
+	waitDepth int
 }
 
 const (
@@ -181,6 +193,7 @@ const (
 	cAccept
 	cCommit
 	cRead
+	cDelegated // executed by a designated replica (backlog.go)
 	cApply
 )
 
@@ -201,6 +214,11 @@ type coordState struct {
 	reads    int
 	applied  map[int32]bool
 	total    int // replicas of the shards of the transaction
+	// the coordinator this replica executes the transaction for (backlog.go),
+	// -1 if it coordinates it
+	execFor int32
+	// whether to delegate the transaction is decided (backlog.go)
+	decided bool
 }
 
 type Replica struct {
@@ -210,12 +228,14 @@ type Replica struct {
 	shard    int
 	n, f     int
 	optimise int
+	backlog  int // designated replicas (backlog.go)
 
 	msgs                                                chan fastrpc.Serializable
 	submitRPC, preAcceptRPC, preAcceptOKRPC             uint8
 	fastAcceptRPC, fastAcceptOKRPC, acceptRPC           uint8
 	acceptOKRPC, commitRPC, commitOKRPC, stableRPC      uint8
 	readRPC, readOKRPC, applyRPC, appliedRPC, forgetRPC uint8
+	readWaitRPC, delegateRPC, resultRPC                 uint8
 
 	hlc uint64
 	// the data of this replica's shard. A hash map rather than the replica's
@@ -225,6 +245,8 @@ type Replica struct {
 	txns   map[TxnId]*txn
 	keys   map[state.Key]*keyState
 	coords map[TxnId]*coordState
+	// transactions executed for their coordinators (backlog.go)
+	execs  map[TxnId]*coordState
 	gone   [2]map[TxnId]struct{}
 	stamp  uint64
 	ticks  int
@@ -235,8 +257,13 @@ type Replica struct {
 	out     []*outbox // per peer (net.go)
 	replies chan clientReply
 
-	fast, medium, slow int
-	executed           int
+	fast, medium, slow       int
+	executed                 int
+	delegated, executedFor   int // since the last report (backlog.go)
+	delegTotal, execForTotal int // since the start (read by the tests)
+	// smallest round trip to each peer measured at start-up, in nanoseconds
+	// (nil if not measured)
+	rtt []int64
 	// time the event loop spent handling messages since the last report
 	busy       time.Duration
 	lastReport time.Time
@@ -271,6 +298,13 @@ func New(alias string, id int, peerAddrList []string, shardSize int, conf *confi
 	if err != nil {
 		logger.Fatal(err)
 	}
+	bopt, err := ParseBacklog(conf.AccordBacklog)
+	if err != nil {
+		logger.Fatal(err)
+	}
+	if bopt >= lay.ShardSize {
+		logger.Fatal("accordBacklog: position ", bopt, " in shards of ", lay.ShardSize, " replicas")
+	}
 	r := &Replica{
 		Replica:  replica.New(alias, id, lay.F(), peerAddrList, true, true, false, conf, logger),
 		lay:      lay,
@@ -278,11 +312,13 @@ func New(alias string, id int, peerAddrList []string, shardSize int, conf *confi
 		n:        lay.ShardSize,
 		f:        lay.F(),
 		optimise: opt,
+		backlog:  bopt,
 		msgs:     make(chan fastrpc.Serializable, defs.CHAN_BUFFER_SIZE),
 		store:    make(map[state.Key]state.Value),
 		txns:     make(map[TxnId]*txn),
 		keys:     make(map[state.Key]*keyState),
 		coords:   make(map[TxnId]*coordState),
+		execs:    make(map[TxnId]*coordState),
 		replies:  make(chan clientReply, defs.CHAN_BUFFER_SIZE),
 
 		deadlineOpt: dopt,
@@ -309,6 +345,9 @@ func New(alias string, id int, peerAddrList []string, shardSize int, conf *confi
 	r.applyRPC = reg(new(Apply))
 	r.appliedRPC = reg(new(Applied))
 	r.forgetRPC = reg(new(Forget))
+	r.readWaitRPC = reg(new(ReadWait))
+	r.delegateRPC = reg(new(Delegate))
+	r.resultRPC = reg(new(Result))
 
 	go r.run()
 	return r
@@ -316,7 +355,16 @@ func New(alias string, id int, peerAddrList []string, shardSize int, conf *confi
 
 func (r *Replica) run() {
 	r.ConnectToPeers()
-	if closestPeers {
+	if testRTT != nil {
+		r.M.Lock()
+		for p := range r.MinLatencies {
+			if int32(p) != r.Id {
+				r.MinLatencies[p] = int64(testRTT(r.Id, int32(p)))
+			}
+		}
+		r.M.Unlock()
+		r.orderPeers()
+	} else if closestPeers {
 		r.ComputeClosestPeers()
 		r.orderPeers()
 	}
@@ -407,6 +455,12 @@ func (r *Replica) dispatch(m fastrpc.Serializable) {
 		r.handleApplied(m)
 	case *Forget:
 		r.handleForget(m)
+	case *ReadWait:
+		r.handleReadWait(m)
+	case *Delegate:
+		r.handleDelegate(m)
+	case *Result:
+		r.handleResult(m)
 	case tickMsg:
 		r.onTick()
 	case deadlineMsg:
@@ -421,7 +475,11 @@ func (r *Replica) send(p int32, code uint8, m fastrpc.Serializable) {
 		r.selfq = append(r.selfq, m)
 		return
 	}
-	r.out[p].put(code, m)
+	var due time.Time
+	if linkDelay != nil {
+		due = time.Now().Add(linkDelay(r.Id, p))
+	}
+	r.out[p].put(code, m, due)
 }
 
 // ---- helpers ----
@@ -491,6 +549,7 @@ func (r *Replica) orderPeers() {
 		return rtt[a] < rtt[b]
 	})
 	r.PreferredPeerOrder = append(order, r.Id)
+	r.rtt = rtt
 	var b strings.Builder
 	for _, p := range order {
 		fmt.Fprintf(&b, " %d:%.1f", p, float64(rtt[p])/1e6)
@@ -704,21 +763,28 @@ func txnOf(c *state.Command) (cmds []state.Command, txn bool) {
 	return []state.Command{*c}, false
 }
 
-func (r *Replica) handlePropose(m *defs.GPropose) {
-	cmds, isTxn := txnOf(&m.Command)
-	cs := &coordState{client: m, txn: isTxn, cmds: cmds, start: time.Now()}
+// shardsOf returns the shards of the commands, in increasing order.
+func (r *Replica) shardsOf(cmds []state.Command) []int {
+	var ss []int
 	seen := make([]bool, r.lay.NumShards())
 	for _, c := range cmds {
 		if state.HasKey(c.Op) && !seen[r.lay.ShardOfKey(c.K)] {
 			seen[r.lay.ShardOfKey(c.K)] = true
-			cs.shards = append(cs.shards, r.lay.ShardOfKey(c.K))
+			ss = append(ss, r.lay.ShardOfKey(c.K))
 		}
 	}
+	sort.Ints(ss)
+	return ss
+}
+
+func (r *Replica) handlePropose(m *defs.GPropose) {
+	cmds, isTxn := txnOf(&m.Command)
+	cs := &coordState{client: m, txn: isTxn, cmds: cmds, start: time.Now(), execFor: -1}
+	cs.shards = r.shardsOf(cmds)
 	if len(cs.shards) == 0 {
 		r.reply(cs, make([]state.Value, len(cmds)))
 		return
 	}
-	sort.Ints(cs.shards)
 	id := r.now() // line 3
 	cs.mask = shardMask(cs.shards)
 	cs.opt = r.optimise == OptAll ||
@@ -739,6 +805,7 @@ func (r *Replica) handlePropose(m *defs.GPropose) {
 		cs.sh[s] = sc
 		cs.total += len(sc.replicas)
 	}
+	cs.applied = make(map[int32]bool, cs.total)
 	r.coords[id] = cs
 	for _, s := range cs.shards {
 		sc := cs.sh[s]
@@ -997,10 +1064,15 @@ func (r *Replica) handleCommitOK(m *CommitOK) {
 }
 
 // startReads: lines 100-103. A shard whose commands read nothing needs no Read.
+// The coordinator's Reads ask to be told if they must wait (backlog.go).
 func (r *Replica) startReads(id TxnId, cs *coordState) {
 	cs.phase = cRead
+	notify := boolByte(r.backlog != BacklogOff && cs.execFor < 0)
 	for _, s := range cs.shards {
 		sc := cs.sh[s]
+		if sc.read {
+			continue // read by the coordinator (backlog.go)
+		}
 		needs := false
 		for _, c := range sc.cmds {
 			if state.NeedsRead(c.Op) {
@@ -1012,7 +1084,7 @@ func (r *Replica) startReads(id TxnId, cs *coordState) {
 			cs.reads++
 			continue
 		}
-		r.send(r.nearestOf(s), r.readRPC, &Read{Id: id, From: r.Id})
+		r.send(r.nearestOf(s), r.readRPC, &Read{Id: id, From: r.Id, Notify: notify})
 	}
 	if cs.reads == len(cs.shards) {
 		r.finish(id, cs)
@@ -1021,6 +1093,9 @@ func (r *Replica) startReads(id TxnId, cs *coordState) {
 
 func (r *Replica) handleReadOK(m *ReadOK) {
 	cs := r.coords[m.Id]
+	if cs == nil {
+		cs = r.execs[m.Id]
+	}
 	if cs == nil || cs.phase != cRead {
 		return
 	}
@@ -1033,11 +1108,14 @@ func (r *Replica) handleReadOK(m *ReadOK) {
 	cs.reads++
 	if cs.reads == len(cs.shards) {
 		r.finish(m.Id, cs)
+		return
 	}
+	r.maybeDelegate(m.Id, cs)
 }
 
-// finish executes the transaction on the values read, answers the client and
-// sends the writes to the replicas (lines 104-106).
+// finish executes the transaction on the values read, answers the client (or
+// the coordinator, for a delegated transaction) and sends the writes to the
+// replicas (lines 104-106).
 func (r *Replica) finish(id TxnId, cs *coordState) {
 	view := make(map[state.Key]KV)
 	for _, s := range cs.shards {
@@ -1084,7 +1162,12 @@ func (r *Replica) finish(id TxnId, cs *coordState) {
 			written[c.K] = true
 		}
 	}
-	r.reply(cs, vals) // line 105
+	if cs.execFor >= 0 { // backlog.go
+		r.send(cs.execFor, r.resultRPC, &Result{Id: id, V: replyValue(cs, vals)})
+		delete(r.execs, id)
+	} else {
+		r.reply(cs, vals) // line 105
+	}
 	for _, s := range cs.shards {
 		sc := cs.sh[s]
 		var ws []KV
@@ -1099,23 +1182,31 @@ func (r *Replica) finish(id TxnId, cs *coordState) {
 		}
 	}
 	cs.phase = cApply
-	cs.applied = make(map[int32]bool, cs.total)
+	r.maybeForget(id, cs)
 }
 
+// handleApplied: with a delegated transaction, Applied may arrive before the
+// Result.
 func (r *Replica) handleApplied(m *Applied) {
 	cs := r.coords[m.Id]
-	if cs == nil || cs.phase != cApply {
+	if cs == nil || cs.applied == nil {
 		return
 	}
 	cs.applied[m.Replica] = true
-	if len(cs.applied) == cs.total {
-		delete(r.coords, m.Id)
-		r.forget = append(r.forget, m.Id)
+	r.maybeForget(m.Id, cs)
+}
+
+// maybeForget forgets a transaction once it is executed and every replica
+// applied it.
+func (r *Replica) maybeForget(id TxnId, cs *coordState) {
+	if cs.execFor < 0 && cs.phase == cApply && len(cs.applied) == cs.total {
+		delete(r.coords, id)
+		r.forget = append(r.forget, id)
 	}
 }
 
-// reply answers the client of a transaction.
-func (r *Replica) reply(cs *coordState, vals []state.Value) {
+// replyValue is the value returned to the client of a transaction.
+func replyValue(cs *coordState, vals []state.Value) state.Value {
 	var v state.Value
 	if cs.txn {
 		v = state.EncodeValues(vals)
@@ -1125,6 +1216,15 @@ func (r *Replica) reply(cs *coordState, vals []state.Value) {
 	if v == nil {
 		v = state.NIL()
 	}
+	return v
+}
+
+// reply answers the client of a transaction.
+func (r *Replica) reply(cs *coordState, vals []state.Value) {
+	r.sendReply(cs, replyValue(cs, vals))
+}
+
+func (r *Replica) sendReply(cs *coordState, v state.Value) {
 	r.replies <- clientReply{&defs.ProposeReplyTS{
 		OK:        defs.TRUE,
 		CommandId: cs.client.CommandId,
@@ -1231,6 +1331,9 @@ func (r *Replica) handleRead(m *Read) {
 		x.readAt = time.Now()
 	}
 	x.readers = append(x.readers, m.From)
+	if m.Notify == 1 {
+		x.notify = append(x.notify, m.From)
+	}
 	r.ready = append(r.ready, x)
 }
 
@@ -1283,14 +1386,20 @@ func (r *Replica) blocker(x *txn) *txn {
 // progress answers the Reads of a stable transaction and applies it, once it
 // does not need to wait for any of its dependencies.
 func (r *Replica) progress(x *txn) {
-	if x.phase != STABLE || x.executed || x.waitingOn != nil {
+	if x.executed {
+		return
+	}
+	if x.phase != STABLE || x.waitingOn != nil {
+		r.notifyWait(x)
 		return
 	}
 	if b := r.blocker(x); b != nil {
 		x.waitingOn = b
 		b.waiters = append(b.waiters, x)
+		r.notifyWait(x)
 		return
 	}
+	x.notify = nil
 	if len(x.readers) > 0 {
 		r.rd.note(x)
 	}
@@ -1370,7 +1479,7 @@ func (r *Replica) onTick() {
 	// one core: near 100%, it limits the throughput)
 	if el := time.Since(r.lastReport); el >= 10*time.Second {
 		r.Printf("accord: event loop busy %.0f%%, %d transactions live, %d coordinated%s",
-			100*r.busy.Seconds()/el.Seconds(), len(r.txns), len(r.coords), r.deadlineReport()+r.rd.report())
+			100*r.busy.Seconds()/el.Seconds(), len(r.txns), len(r.coords), r.deadlineReport()+r.rd.report()+r.backlogReport())
 		r.busy, r.lastReport = 0, time.Now()
 	}
 	if len(r.forget) > 0 {

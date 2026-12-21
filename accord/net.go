@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/imdea-software/swiftpaxos/replica/defs"
 	fastrpc "github.com/imdea-software/swiftpaxos/rpc"
@@ -21,7 +22,12 @@ import (
 type queued struct {
 	code uint8
 	m    fastrpc.Serializable
+	due  time.Time // with linkDelay: when it may be written
 }
+
+// linkDelay (tests) delays the messages from one replica to another, to
+// simulate the latencies between data centres in one process.
+var linkDelay func(from, to int32) time.Duration
 
 // outbox holds the messages to a peer not yet written.
 type outbox struct {
@@ -36,9 +42,9 @@ func newOutbox() *outbox {
 }
 
 // put queues a message (event loop).
-func (o *outbox) put(code uint8, m fastrpc.Serializable) {
+func (o *outbox) put(code uint8, m fastrpc.Serializable, due time.Time) {
 	o.mu.Lock()
-	o.q = append(o.q, queued{code, m})
+	o.q = append(o.q, queued{code, m, due})
 	o.mu.Unlock()
 	select {
 	case o.kick <- struct{}{}:
@@ -58,23 +64,35 @@ func (r *Replica) flusher(p int32, o *outbox) {
 		o.q = o.spare[:0]
 		o.mu.Unlock()
 		for i := range q {
+			if !q[i].due.IsZero() {
+				if d := time.Until(q[i].due); d > 0 {
+					r.write(p, &buf) // what is due, then wait for the next one
+					time.Sleep(d)
+				}
+			}
 			buf.WriteByte(q[i].code)
 			q[i].m.Marshal(&buf)
 			q[i] = queued{}
 		}
-		if buf.Len() > 0 {
-			r.M.Lock()
-			if w := r.PeerWriters[p]; w != nil {
-				w.Write(buf.Bytes())
-				w.Flush()
-			}
-			r.M.Unlock()
-			buf.Reset()
-		}
+		r.write(p, &buf)
 		o.mu.Lock()
 		o.spare = q[:0]
 		o.mu.Unlock()
 	}
+}
+
+// write sends the content of buf to peer p, and empties it.
+func (r *Replica) write(p int32, buf *bytes.Buffer) {
+	if buf.Len() == 0 {
+		return
+	}
+	r.M.Lock()
+	if w := r.PeerWriters[p]; w != nil {
+		w.Write(buf.Bytes())
+		w.Flush()
+	}
+	r.M.Unlock()
+	buf.Reset()
 }
 
 // tickMsg is a tick of the replica's timer, delivered as a message.

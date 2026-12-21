@@ -476,10 +476,12 @@ func (m *Stable) Unmarshal(r io.Reader) error {
 }
 
 // Read (line 102): the coordinator asks a replica of a shard for the values of
-// the keys that the transaction reads there.
+// the keys that the transaction reads there. With Notify (backlog execution,
+// backlog.go), a replica that cannot answer at once says so (ReadWait).
 type Read struct {
-	Id   TxnId
-	From int32
+	Id     TxnId
+	From   int32
+	Notify uint8
 }
 
 func (m *Read) New() fastrpc.Serializable { return new(Read) }
@@ -487,11 +489,94 @@ func (m *Read) Marshal(w io.Writer) {
 	e := &enc{w: w}
 	e.ts(m.Id)
 	e.i32(m.From)
+	e.u8(m.Notify)
 }
 func (m *Read) Unmarshal(r io.Reader) error {
 	d := &dec{r: r}
 	m.Id = d.ts()
 	m.From = d.i32()
+	m.Notify = d.u8()
+	return d.err
+}
+
+// ReadWait (backlog execution, not in the paper): the replica must wait
+// before answering a Read with Notify; Key is the transaction's key on its
+// shard with the most transactions queued before it there, Depth their number.
+type ReadWait struct {
+	Id    TxnId
+	Shard int32
+	Key   state.Key
+	Depth int32
+}
+
+func (m *ReadWait) New() fastrpc.Serializable { return new(ReadWait) }
+func (m *ReadWait) Marshal(w io.Writer) {
+	e := &enc{w: w}
+	e.ts(m.Id)
+	e.i32(m.Shard)
+	e.u64(uint64(m.Key))
+	e.i32(m.Depth)
+}
+func (m *ReadWait) Unmarshal(r io.Reader) error {
+	d := &dec{r: r}
+	m.Id = d.ts()
+	m.Shard = d.i32()
+	m.Key = state.Key(d.u64())
+	m.Depth = d.i32()
+	return d.err
+}
+
+// Delegate (backlog execution): the coordinator of a stable transaction asks
+// the designated replica of its contended key to execute it (lines 100-106).
+// Cmds are all the commands of the transaction, Vals the values already read
+// on the shards of ReadMask.
+type Delegate struct {
+	Id       TxnId
+	Shards   uint64
+	Txn      uint8 // the client sent a TXN command
+	Cmds     []state.Command
+	ReadMask uint64
+	Vals     []KV
+}
+
+func (m *Delegate) New() fastrpc.Serializable { return new(Delegate) }
+func (m *Delegate) Marshal(w io.Writer) {
+	e := &enc{w: w}
+	e.ts(m.Id)
+	e.u64(m.Shards)
+	e.u8(m.Txn)
+	e.cmds(m.Cmds)
+	e.u64(m.ReadMask)
+	e.kvs(m.Vals)
+}
+func (m *Delegate) Unmarshal(r io.Reader) error {
+	d := &dec{r: r}
+	m.Id = d.ts()
+	m.Shards = d.u64()
+	m.Txn = d.u8()
+	m.Cmds = d.cmds()
+	m.ReadMask = d.u64()
+	m.Vals = d.kvs()
+	return d.err
+}
+
+// Result (backlog execution): the reply to the client of a delegated
+// transaction, which its coordinator forwards.
+type Result struct {
+	Id TxnId
+	V  state.Value
+}
+
+func (m *Result) New() fastrpc.Serializable { return new(Result) }
+func (m *Result) Marshal(w io.Writer) {
+	e := &enc{w: w}
+	e.ts(m.Id)
+	e.bytes(m.V)
+}
+func (m *Result) Unmarshal(r io.Reader) error {
+	d := &dec{r: r}
+	m.Id = d.ts()
+	m.V = d.bytes()
 	return d.err
 }
 
