@@ -305,7 +305,9 @@ Effect, in the simulation of the AWS deployment (`wan_test.go`, ci = 0.01,
 0 (Singapore) and 5,693 at position 2 (Ashburn), the latter two using the
 12 cores of the machine. `hash` levels off near 3,000 tx/s: two-partition
 transactions whose hot keys are designated in two regions cost their chains
-two one-way delays. At ci = 0.0001 it costs nothing. Details in
+two one-way delays. At ci = 0.0001 it costs nothing. On AWS (21 December,
+ci = 0.01, position 0) the throughput no longer levels off near 2,000 tx/s:
+6,539 at 1,024 clients per site and 12,345 at 2,048. Details in
 `JAVA_DIFFERENCES.md`, entry 4.
 
 ## One-shot transactions (oneshot.go)
@@ -370,6 +372,11 @@ take the slow path at 800 clients per site, and a transaction waits for
 its dependencies to commit. Every 10 s a replica logs the transactions it
 coordinated as one-shot, those it executed, and the mean wait at the
 barrier.
+
+On AWS (21 December), as predicted: at ci = 0.01, 13–20% more throughput
+than backlog execution from 128 clients per site (14,726 tx/s at 2,048),
+and 0.3–4.4% more at ci = 0.0001 (38,047 tx/s at 2,048). Details in
+`JAVA_DIFFERENCES.md`, entry 3.
 
 ## Implementation notes
 

@@ -147,7 +147,15 @@ wide-area delay between two transactions and no region that executes all
 of them. In the simulation of the AWS deployment at ci = 0.01, 14–21% more
 throughput than backlog execution and a p99 about 25% lower (6,018 against
 5,008 tx/s at 800 clients per site); 1–4% more at ci = 0.0001. Details in
-`DESIGN.md`, "One-shot transactions". Not measured on AWS yet.
+`DESIGN.md`, "One-shot transactions".
+
+On AWS (21 December, image 37c7e9e, same deployment and set-up as entry 4's
+AWS runs, clients to their closest replica): at ci = 0.01, 13–20% more
+throughput than backlog execution from 128 clients per site (2,708 tx/s at
+256, 4,379 at 512, 7,827 at 1,024, 14,726 at 2,048, against 5,167 for
+Java's peak), worst-site medians 16–27% lower; at ci = 0.0001, 0.3–4.4% more
+(38,047 tx/s at 2,048 clients per site). The barrier costs 2–8 ms on average
+at ci = 0.01. No transaction failed.
 
 ## 4. Who executes a contended transaction (backlog execution) — same idea, simpler rule
 
@@ -220,6 +228,15 @@ shard's reads before writing, which tied the chains of two-partition
 transactions together. On AWS at ci = 0.01 (300 hot records), Go levelled
 off at about 2,000 tx/s (2,218 at 2,048 clients per site), against 5,167 for
 Java.
+
+On AWS (21 December, image 46c38f0, 15 m5.4xlarge in 5 regions, 1M records
+per partition, clients to their closest replica), at ci = 0.01 and position
+0: 2,334 tx/s at 256 clients per site, 3,775 at 512, 6,539 at 1,024 and
+12,345 at 2,048, worst-site p99 1.1–1.8 s (before: 1.6–6.8 s). At position 2
+(Ashburn, the most central region): 2–16% more at every point (14,289 tx/s
+at 2,048), medians 15–20% lower under load. At ci = 0.0001 it costs
+0.3–1.7% of the throughput (36,455 tx/s at 2,048 clients per site), with the
+same medians. No transaction failed.
 
 The in-process simulation of the AWS deployment (`wan_test.go`: 15
 replicas, the one-way delays of the model between them, closed-loop Calvin
