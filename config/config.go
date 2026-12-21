@@ -92,6 +92,11 @@ type Config struct {
 	// the transactions of contended keys (off, hash, or a position in the
 	// shards; empty: position 0, as the Java image)
 	AccordBacklog string
+	// Accord: execution of one-shot transactions by every replica, with a
+	// barrier across their shards (sync, the default if empty) or without
+	// (nosync); off: by their coordinator, as the other transactions (and as
+	// the Java image)
+	AccordOneShot string
 	// replicas send replies directly to clients
 	Fast bool
 	// address of the leader or nil
@@ -245,6 +250,9 @@ func Read(filename, alias string) (*Config, error) {
 				ok = true
 			case "accordbacklog":
 				c.AccordBacklog, err = expectString(words)
+				ok = true
+			case "accordoneshot":
+				c.AccordOneShot, err = expectString(words)
 				ok = true
 			case "optread":
 				c.Optread, err = expectBool(words)

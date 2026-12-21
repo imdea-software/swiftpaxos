@@ -30,6 +30,10 @@
 //     transactions, the coordinator hands the execution over to the
 //     designated replica of the contended key, so that the transactions of a
 //     hot key are executed in one data centre.
+//   - One-shot transactions (oneshot.go, on by default): every replica
+//     executes its shard's part of a transaction whose shards need no values
+//     from each other, once it is stable and ready there (after a barrier
+//     across the shards, or without), and the coordinator reads the results.
 //
 // Transactions executed by every replica of their shards are forgotten: they
 // are removed from the conflict lists (DESIGN.md, "Dependency sets").
@@ -38,7 +42,6 @@ package accord
 import (
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -135,6 +138,13 @@ type txn struct {
 	apply    *Apply  // received, not yet applied
 	readers  []int32 // Read requests waiting
 	notify   []int32 // readers to tell if the Read must wait (backlog.go)
+	// executed by the replicas (oneshot.go): Ready sent, when, the shards
+	// whose Ready arrived, and the results of the shard's commands
+	oneShot   bool
+	readySent bool
+	readyAt   time.Time
+	syncs     uint64
+	results   []KV
 	// execution: deps and depsPlus before next are satisfied
 	next      int
 	waitingOn *txn
@@ -219,6 +229,8 @@ type coordState struct {
 	execFor int32
 	// whether to delegate the transaction is decided (backlog.go)
 	decided bool
+	// executed by the replicas (oneshot.go)
+	oneShot bool
 }
 
 type Replica struct {
@@ -229,13 +241,14 @@ type Replica struct {
 	n, f     int
 	optimise int
 	backlog  int // designated replicas (backlog.go)
+	oneShot  int // execution of one-shot transactions (oneshot.go)
 
 	msgs                                                chan fastrpc.Serializable
 	submitRPC, preAcceptRPC, preAcceptOKRPC             uint8
 	fastAcceptRPC, fastAcceptOKRPC, acceptRPC           uint8
 	acceptOKRPC, commitRPC, commitOKRPC, stableRPC      uint8
 	readRPC, readOKRPC, applyRPC, appliedRPC, forgetRPC uint8
-	readWaitRPC, delegateRPC, resultRPC                 uint8
+	readWaitRPC, delegateRPC, resultRPC, readyRPC       uint8
 
 	hlc uint64
 	// the data of this replica's shard. A hash map rather than the replica's
@@ -261,6 +274,7 @@ type Replica struct {
 	executed                 int
 	delegated, executedFor   int // since the last report (backlog.go)
 	delegTotal, execForTotal int // since the start (read by the tests)
+	os                       oneShotStats
 	// smallest round trip to each peer measured at start-up, in nanoseconds
 	// (nil if not measured)
 	rtt []int64
@@ -305,6 +319,10 @@ func New(alias string, id int, peerAddrList []string, shardSize int, conf *confi
 	if bopt >= lay.ShardSize {
 		logger.Fatal("accordBacklog: position ", bopt, " in shards of ", lay.ShardSize, " replicas")
 	}
+	oopt, err := ParseOneShot(conf.AccordOneShot)
+	if err != nil {
+		logger.Fatal(err)
+	}
 	r := &Replica{
 		Replica:  replica.New(alias, id, lay.F(), peerAddrList, true, true, false, conf, logger),
 		lay:      lay,
@@ -313,6 +331,7 @@ func New(alias string, id int, peerAddrList []string, shardSize int, conf *confi
 		f:        lay.F(),
 		optimise: opt,
 		backlog:  bopt,
+		oneShot:  oopt,
 		msgs:     make(chan fastrpc.Serializable, defs.CHAN_BUFFER_SIZE),
 		store:    make(map[state.Key]state.Value),
 		txns:     make(map[TxnId]*txn),
@@ -348,6 +367,7 @@ func New(alias string, id int, peerAddrList []string, shardSize int, conf *confi
 	r.readWaitRPC = reg(new(ReadWait))
 	r.delegateRPC = reg(new(Delegate))
 	r.resultRPC = reg(new(Result))
+	r.readyRPC = reg(new(Ready))
 
 	go r.run()
 	return r
@@ -461,6 +481,8 @@ func (r *Replica) dispatch(m fastrpc.Serializable) {
 		r.handleDelegate(m)
 	case *Result:
 		r.handleResult(m)
+	case *Ready:
+		r.handleReady(m)
 	case tickMsg:
 		r.onTick()
 	case deadlineMsg:
@@ -790,6 +812,14 @@ func (r *Replica) handlePropose(m *defs.GPropose) {
 	cs.opt = r.optimise == OptAll ||
 		(r.optimise == OptLocal && len(cs.shards) == 1 && cs.shards[0] == r.shard)
 	cs.fastQ = r.fastQuorum(cs.opt)
+	var guards []state.Command
+	if r.oneShot != OneShotOff {
+		if cs.oneShot, guards = oneShotOf(cmds, len(cs.shards)); cs.oneShot {
+			r.os.coordinated++
+		} else {
+			guards = nil
+		}
+	}
 	cs.sh = make(map[int]*shardCoord, len(cs.shards))
 	for _, s := range cs.shards {
 		sc := &shardCoord{
@@ -798,6 +828,9 @@ func (r *Replica) handlePropose(m *defs.GPropose) {
 			replies:   make(map[int32]*PreAcceptOK),
 			accepts:   make(map[int32][]TxnId),
 			commitOKs: make(map[int32]bool),
+		}
+		if len(guards) > 0 { // a one-shot transaction on one shard: its guards go to the replicas
+			sc.cmds = append(guards, sc.cmds...)
 		}
 		if cs.opt {
 			sc.pc = r.nearestOf(s)
@@ -1015,7 +1048,7 @@ func (r *Replica) commit(id TxnId, cs *coordState, path uint8) {
 	for _, s := range cs.shards {
 		sc := cs.sh[s]
 		cm := &Commit{Id: id, Ts: ts, Shards: cs.mask, Path: path, Stable: boolByte(path != SLOW),
-			Cmds: sc.cmds, Deps: sc.deps, DepsPlus: sc.depsPlus}
+			OneShot: boolByte(cs.oneShot), Cmds: sc.cmds, Deps: sc.deps, DepsPlus: sc.depsPlus}
 		for _, p := range sc.replicas {
 			r.send(p, r.commitRPC, cm)
 		}
@@ -1064,10 +1097,11 @@ func (r *Replica) handleCommitOK(m *CommitOK) {
 }
 
 // startReads: lines 100-103. A shard whose commands read nothing needs no Read.
-// The coordinator's Reads ask to be told if they must wait (backlog.go).
+// The coordinator's Reads ask to be told if they must wait (backlog.go). Those
+// of a one-shot transaction return the results of the shard (oneshot.go).
 func (r *Replica) startReads(id TxnId, cs *coordState) {
 	cs.phase = cRead
-	notify := boolByte(r.backlog != BacklogOff && cs.execFor < 0)
+	notify := boolByte(r.backlog != BacklogOff && cs.execFor < 0 && !cs.oneShot)
 	for _, s := range cs.shards {
 		sc := cs.sh[s]
 		if sc.read {
@@ -1087,6 +1121,15 @@ func (r *Replica) startReads(id TxnId, cs *coordState) {
 		r.send(r.nearestOf(s), r.readRPC, &Read{Id: id, From: r.Id, Notify: notify})
 	}
 	if cs.reads == len(cs.shards) {
+		r.readsDone(id, cs)
+	}
+}
+
+// readsDone: every shard answered the coordinator's Reads.
+func (r *Replica) readsDone(id TxnId, cs *coordState) {
+	if cs.oneShot {
+		r.finishOneShot(id, cs)
+	} else {
 		r.finish(id, cs)
 	}
 }
@@ -1107,10 +1150,12 @@ func (r *Replica) handleReadOK(m *ReadOK) {
 	sc.vals = m.Vals
 	cs.reads++
 	if cs.reads == len(cs.shards) {
-		r.finish(m.Id, cs)
+		r.readsDone(m.Id, cs)
 		return
 	}
-	r.maybeDelegate(m.Id, cs)
+	if !cs.oneShot {
+		r.maybeDelegate(m.Id, cs)
+	}
 }
 
 // finish executes the transaction on the values read, answers the client (or
@@ -1123,45 +1168,8 @@ func (r *Replica) finish(id TxnId, cs *coordState) {
 			view[kv.K] = kv
 		}
 	}
-	// the guard of the transaction, on the values read
-	ok := true
-	for _, c := range cs.cmds {
-		if c.Op != state.GUARD {
-			continue
-		}
-		var sum int64
-		counted := make(map[state.Key]bool)
-		for _, d := range cs.cmds {
-			if d.Op == state.INCR && !counted[d.K] {
-				counted[d.K] = true
-				sum += state.Counter(view[d.K].V, view[d.K].Present, string(c.V))
-			}
-		}
-		ok = ok && sum >= 0
-	}
-	vals := make([]state.Value, len(cs.cmds))
-	written := make(map[state.Key]bool)
-	for i, c := range cs.cmds {
-		vals[i] = state.NIL()
-		if !state.HasKey(c.Op) {
-			continue
-		}
-		cur := view[c.K]
-		nv, np, res := c.Eval(cur.V, cur.Present)
-		if !ok && state.IsWrite(c.Op) {
-			if c.Op == state.INCR {
-				col, _ := state.IncrColumn(c.V)
-				res = state.Value(strconv.FormatInt(state.Counter(cur.V, cur.Present, col), 10))
-			}
-			vals[i] = res
-			continue
-		}
-		vals[i] = res
-		if state.IsWrite(c.Op) {
-			view[c.K] = KV{c.K, nv, np}
-			written[c.K] = true
-		}
-	}
+	// the commands and the guard, on the values read (oneshot.go)
+	vals, written := evaluate(cs.cmds, view)
 	if cs.execFor >= 0 { // backlog.go
 		r.send(cs.execFor, r.resultRPC, &Result{Id: id, V: replyValue(cs, vals)})
 		delete(r.execs, id)
@@ -1298,6 +1306,7 @@ func (r *Replica) handleCommit(m *Commit) {
 	}
 	r.record(x, m.Shards, m.Cmds)
 	x.ts, x.deps, x.depsPlus = m.Ts, m.Deps, m.DepsPlus
+	x.oneShot = m.OneShot == 1
 	x.phase = COMMITTED
 	if m.Stable == 1 || x.stableEarly {
 		x.phase = STABLE
@@ -1324,9 +1333,14 @@ func (r *Replica) handleStable(m *Stable) {
 	}
 }
 
-// handleRead: lines 107-109 (answered by progress, once possible).
+// handleRead: lines 107-109 (answered by progress, once possible; at once
+// for a one-shot transaction already executed here).
 func (r *Replica) handleRead(m *Read) {
 	x := r.get(m.Id)
+	if x.executed && x.oneShot {
+		r.send(m.From, r.readOKRPC, &ReadOK{Id: x.id, Shard: int32(r.shard), Vals: x.results})
+		return
+	}
 	if x.readAt.IsZero() {
 		x.readAt = time.Now()
 	}
@@ -1400,6 +1414,10 @@ func (r *Replica) progress(x *txn) {
 		return
 	}
 	x.notify = nil
+	if x.oneShot {
+		r.execOneShot(x)
+		return
+	}
 	if len(x.readers) > 0 {
 		r.rd.note(x)
 	}
@@ -1479,7 +1497,7 @@ func (r *Replica) onTick() {
 	// one core: near 100%, it limits the throughput)
 	if el := time.Since(r.lastReport); el >= 10*time.Second {
 		r.Printf("accord: event loop busy %.0f%%, %d transactions live, %d coordinated%s",
-			100*r.busy.Seconds()/el.Seconds(), len(r.txns), len(r.coords), r.deadlineReport()+r.rd.report()+r.backlogReport())
+			100*r.busy.Seconds()/el.Seconds(), len(r.txns), len(r.coords), r.deadlineReport()+r.rd.report()+r.backlogReport()+r.oneShotReport())
 		r.busy, r.lastReport = 0, time.Now()
 	}
 	if len(r.forget) > 0 {

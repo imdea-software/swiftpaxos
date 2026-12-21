@@ -35,6 +35,7 @@ var (
 	accordOpt    = flag.String("accordOptimise", "", "Accord: fast-path optimisation of §B.1, none, local or all (override the configuration file)")
 	accordDl     = flag.String("accordDeadline", "", "Accord: deadline-ordered delivery of contended PreAccepts, on, off or a fixed one-way latency (override the configuration file)")
 	accordBl     = flag.String("accordBacklog", "", "Accord: backlog execution, off, hash or a position in the shards (override the configuration file)")
+	accordOs     = flag.String("accordOneShot", "", "Accord: execution of one-shot transactions by the replicas, sync, nosync or off (override the configuration file)")
 )
 
 func main() {
@@ -65,6 +66,9 @@ func main() {
 	}
 	if *accordBl != "" {
 		c.AccordBacklog = *accordBl
+	}
+	if *accordOs != "" {
+		c.AccordOneShot = *accordOs
 	}
 	defs.LatencyConf = *latency
 

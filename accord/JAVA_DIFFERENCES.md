@@ -9,7 +9,8 @@ Each entry gives the Java behaviour with a pointer into the code, the Go
 behaviour, what it changes in the benchmarks, and a status:
 
 - **same**: no difference that matters for the benchmarks;
-- **intended**: a deliberate simplification of the toy;
+- **intended**: a deliberate choice of the toy, a simplification or a change
+  of the protocol (then with Java's behaviour as an option);
 - **to fix**: the toy should follow Java (or offer Java's behaviour as an
   option, and use it by default);
 - **open**: a difference seen in the measurements whose cause is not known.
@@ -24,7 +25,8 @@ Versions compared:
   `preaccept_deadline_penalty: LinkLatencyPreAcceptPenalty`. It does not set
   `permit_fast_path`, so every fast path is permitted.
 - Go: branch `accord` at bba26e7; entry 4 since backlog execution
-  (`backlog.go`).
+  (`backlog.go`), entry 3 since the execution of one-shot transactions by
+  the replicas (`oneshot.go`).
 - Benchmark: the Calvin micro-benchmark of cassandra-evaluation
   (`calvin_ubench.sh`): 10 records per transaction, 10% of them on two
   partitions, 3 partitions per region, 5 regions.
@@ -35,8 +37,8 @@ Versions compared:
 |---|---|---|
 | 1 | Privileged-coordinator fast path (§B.1) | to fix |
 | 2 | Which replica coordinates (client routing) | to fix (option exists, off by default) |
-| 3 | Execution at the replicas | same for Calvin |
-| 4 | Who executes a contended transaction (backlog execution) | same idea, simpler rule (`backlog.go`, on by default) |
+| 3 | Execution at the replicas | intended: one-shot transactions at every replica in Go (`oneshot.go`, on by default; `off` as Java) |
+| 4 | Who executes a contended transaction (backlog execution) | same idea, simpler rule (`backlog.go`, on by default, for the transactions that are not one-shot) |
 | 5 | Which replica a coordinator reads from | same rule, static in Go |
 | 6 | Deadline-ordered delivery of PreAccepts | same rule, static in Go |
 | 7 | Threads and CPU | intended |
@@ -117,17 +119,35 @@ Java.
 
 **Fix.** Turn routing on by default for Accord, once entry 1 is fixed.
 
-## 3. Execution at the replicas — same for Calvin
+## 3. Execution at the replicas — intended
 
 **Java.** The coordinator reads, computes the writes (`Txn.execute` in
 `ExecuteTxn`) and sends them to the replicas. Execution at the replicas
 (`ProtocolModifiers.executeAtReplica`, `replica_execution: ALL` in the
 image) applies only to single-key writes (`mayExecuteAtReplica` requires
-`SingleKey`). So Calvin transactions execute at their coordinator. Cassandra
-turns `SET f += 1` into an automatic read (`TransactionStatement`).
+`SingleKey`). So Calvin transactions execute at their coordinator, or at
+the designated replica (entry 4). Cassandra turns `SET f += 1` into an
+automatic read (`TransactionStatement`).
 
-**Go.** Always at the coordinator (Figure 12 of the paper): it reads each
-shard at one replica, computes the writes and sends `Apply`.
+**Go.** One-shot transactions are executed by every replica of their shards
+(`oneshot.go`, `accordOneShot`: `sync` by default). A transaction is
+one-shot unless it has a guard over the keys of several shards: in the
+Calvin benchmark, every transaction without the invariant check, and the
+single-partition ones with it. Each replica executes its shard's part once
+the transaction is stable and the conflicting transactions with a lower
+timestamp are executed there. With `sync`, it first exchanges `Ready` with
+the replica at its position (its region, on AWS) in each other shard of the
+transaction, as Tempo's `MStable`. The coordinator reads the results from a
+nearby replica of each shard. The other transactions execute at the
+coordinator (Figure 12 of the paper), or at the designated replica (entry
+4). With `off`, every transaction executes as in Java.
+
+**Effect.** The chain of a hot record runs at every replica, with no
+wide-area delay between two transactions and no region that executes all
+of them. In the simulation of the AWS deployment at ci = 0.01, 14–21% more
+throughput than backlog execution and a p99 about 25% lower (6,018 against
+5,008 tx/s at 800 clients per site); 1–4% more at ci = 0.0001. Details in
+`DESIGN.md`, "One-shot transactions". Not measured on AWS yet.
 
 ## 4. Who executes a contended transaction (backlog execution) — same idea, simpler rule
 
@@ -160,8 +180,13 @@ the writes and sends Apply, as a coordinator does, so this works for any
 transaction, including ones whose writes depend on reads elsewhere (the
 invariant check).
 
-**Go (`backlog.go`).** Each key has a designated replica: by default the
-replica at position 0 of its shard (on AWS, the position of a replica in its
+**Go (`backlog.go`).** Since the one-shot path (entry 3, on by default),
+backlog execution applies only to the transactions that are not one-shot:
+in the Calvin benchmark, the two-partition ones with the invariant check.
+The figures below were measured with the one-shot path off.
+
+Each key has a designated replica: by default the replica at position 0 of
+its shard (on AWS, the position of a replica in its
 shard is its region, and position 0 is Singapore), so every contended chain
 executes in one data centre, which is where Java's chains settle. The
 coordinator reads from nearby replicas as before; a replica that must wait

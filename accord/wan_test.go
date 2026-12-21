@@ -37,9 +37,9 @@ const intraOWD = 250 * time.Microsecond
 // of shard 0 there. A transaction increments 1 hot and 9 cold records of its
 // home partition, or with probability ACCORD_MP % (default 10) 1 hot and 4
 // cold records on each of 2 partitions; ACCORD_HOT hot records per partition
-// (default 100, i.e. ci = 0.01). ACCORD_BACKLOG and ACCORD_DEADLINE set the
-// options (default: position 0, and on with the simulated round trips), and
-// ACCORD_MINDEPTH backlogMinDepth. It runs for
+// (default 100, i.e. ci = 0.01). ACCORD_BACKLOG, ACCORD_DEADLINE and
+// ACCORD_ONESHOT set the options (default: position 0, on with the simulated
+// round trips, and sync), and ACCORD_MINDEPTH backlogMinDepth. It runs for
 // ACCORD_WARM seconds (default 5), then measures for ACCORD_WAN seconds.
 // Skipped unless ACCORD_WAN is set.
 func TestWAN(t *testing.T) {
@@ -56,7 +56,8 @@ func TestWAN(t *testing.T) {
 	defer func(d int) { backlogMinDepth = d }(backlogMinDepth)
 	backlogMinDepth = envInt("ACCORD_MINDEPTH", backlogMinDepth)
 	testBacklog, testDeadline = os.Getenv("ACCORD_BACKLOG"), os.Getenv("ACCORD_DEADLINE")
-	defer func() { testBacklog, testDeadline = "", "" }()
+	testOneShot = os.Getenv("ACCORD_ONESHOT")
+	defer func() { testBacklog, testDeadline, testOneShot = "", "", "" }()
 
 	const dcs, shards = 5, 3
 	dc := func(p int32) int { return int(p) % dcs }
@@ -158,13 +159,19 @@ func TestWAN(t *testing.T) {
 		return float64(l[int(p*float64(len(l)-1))]) / 1e6
 	}
 	el := t1.Sub(t0).Seconds()
-	deleg := 0
+	deleg, one := 0, 0
+	var barrier time.Duration
 	for _, r := range reps {
 		deleg += r.delegTotal
+		one += r.os.total
+		barrier += r.os.barrierTotal
 	}
-	t.Logf("backlog %q (min depth %d), %d clients per DC, hot %d, MP %d%%, route %v: %.0f tx/s, p50 %.0f ms, p99 %.0f ms, CPU %.0f%%, %d delegated",
-		testBacklog, backlogMinDepth, perDC, hot, mp, route, float64(len(lat))/el, pct(lat, 0.5), pct(lat, 0.99),
-		100*float64(c1-c0)/float64(t1.Sub(t0)), deleg)
+	t.Logf("backlog %q (min depth %d), one-shot %q, %d clients per DC, hot %d, MP %d%%, route %v: %.0f tx/s, p50 %.0f ms, p99 %.0f ms, CPU %.0f%%, %d delegated, %d one-shot executions",
+		testBacklog, backlogMinDepth, testOneShot, perDC, hot, mp, route, float64(len(lat))/el, pct(lat, 0.5), pct(lat, 0.99),
+		100*float64(c1-c0)/float64(t1.Sub(t0)), deleg, one)
+	if testOneShot == "sync" && one > 0 {
+		t.Logf("  barrier: %.2f ms on average", barrier.Seconds()*1e3/float64(one))
+	}
 	names := []string{"Sin", "Fra", "Ash", "Osa", "Tok"}
 	for g := range perDCLat {
 		t.Logf("  %s: %.0f tx/s, p50 %.0f ms, p99 %.0f ms", names[g], float64(len(perDCLat[g]))/el,

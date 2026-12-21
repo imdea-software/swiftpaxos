@@ -34,6 +34,9 @@ var testDeadline = ""
 // the accordBacklog option of the test clusters
 var testBacklog = ""
 
+// the accordOneShot option of the test clusters (default: sync)
+var testOneShot = ""
+
 // below the ephemeral ports (32768 and up on Linux), which the connections of
 // earlier clusters may hold
 var portCounter int32 = 20000 + int32(os.Getpid()%1000)*10
@@ -70,7 +73,7 @@ func startCluster(t *testing.T, n, shardSize int, opt string) ([]*Replica, []str
 			}
 		}
 	})
-	conf := &config.Config{Proxy: &config.ProxyInfo{}, AccordOptimise: opt, AccordDeadline: testDeadline, AccordBacklog: testBacklog}
+	conf := &config.Config{Proxy: &config.ProxyInfo{}, AccordOptimise: opt, AccordDeadline: testDeadline, AccordBacklog: testBacklog, AccordOneShot: testOneShot}
 	var wg sync.WaitGroup
 	for i := 0; i < n; i++ {
 		wg.Add(1)
@@ -172,7 +175,13 @@ func TestFastQuorum(t *testing.T) {
 func TestTxnsBasic(t *testing.T) {
 	for _, mode := range modes {
 		mode := mode
-		t.Run(mode, func(t *testing.T) {
+		t.Run(mode, func(t *testing.T) { testBasic(t, mode) })
+	}
+}
+
+func testBasic(t *testing.T, mode string) {
+	{
+		{
 			_, addrs, _, _ := startCluster(t, 6, 3, mode)
 			c := dial(t, addrs[1], 1)
 			if _, err := c.do([]state.Command{put(1, "a"), put(2, "b"), put(3, "c")}, 0); err != nil {
@@ -241,12 +250,27 @@ func TestTxnsBasic(t *testing.T) {
 			if vals, err := state.DecodeValues(v); err != nil || len(vals) != 0 {
 				t.Fatalf("malformed transaction returned %q, %v", vals, err)
 			}
-		})
+			// a guard on one shard (keys 10 and 12 of shard 0, at 0 and -3)
+			if _, err := c.do([]state.Command{client.Incr(12, "f", -3)}, 13); err != nil {
+				t.Fatal(err)
+			}
+			vals, err = c.do([]state.Command{client.Incr(10, "f", 1), state.Guard("f"), client.Incr(12, "f", 1)}, 14)
+			if err != nil || string(vals[0]) != "0" || string(vals[2]) != "-3" {
+				t.Fatalf("guard on one shard (sum -3) should write nothing: %q, %v", vals, err)
+			}
+			if _, err := c.do([]state.Command{client.Incr(10, "f", 5)}, 15); err != nil {
+				t.Fatal(err)
+			}
+			vals, err = c.do([]state.Command{client.Incr(10, "f", 1), state.Guard("f"), client.Incr(12, "f", 1)}, 16)
+			if err != nil || string(vals[0]) != "6" || string(vals[2]) != "-2" {
+				t.Fatalf("guard on one shard (sum 2) should increment: %q, %v", vals, err)
+			}
+		}
 	}
 }
 
-// TestCounters runs concurrent Calvin-like transactions (a guard and
-// increments of a few hot counters, on one or two shards). Every increment
+// TestCounters runs concurrent Calvin-like transactions (increments of a few
+// hot counters, on one or two shards, half of them with a guard). Every increment
 // must be counted once, and the values returned for a counter must be
 // distinct.
 func TestCounters(t *testing.T) {
@@ -286,12 +310,14 @@ func TestDeadline(t *testing.T) {
 
 // TestBacklog runs the contended tests without backlog execution
 // (backlog.go), and with designated replicas chosen by key and at a fixed
-// position (the other tests use the default, position 0). Without measured
+// position (the other tests use the default, position 0), with every
+// transaction executed by its coordinator (oneshot.go off). Without measured
 // round trips, only a replica itself is nearby, so the coordinators delegate
 // every transaction queued behind enough others, unless they are the
 // designated replica.
 func TestBacklog(t *testing.T) {
-	defer func() { testBacklog = "" }()
+	testOneShot = "off"
+	defer func() { testBacklog, testOneShot = "", "" }()
 	for _, b := range []string{"off", "hash", "1"} {
 		testBacklog = b
 		for _, cfg := range []struct{ n, shard int }{{5, 0}, {6, 3}} {
@@ -326,8 +352,59 @@ func checkDelegated(t *testing.T, reps []*Replica) {
 	}
 }
 
-// testCounters: clients increment counters of a few keys concurrently; every
-// value is returned once, and the counters end up at the number of increments.
+// TestOneShot runs the tests with the execution of one-shot transactions by
+// the replicas (oneshot.go), with the barrier (the default, also used by the
+// other tests but TestBacklog) and without. In the counter tests, the guarded
+// transactions on two shards take the coordinator path, on the same keys as
+// the one-shot ones.
+func TestOneShot(t *testing.T) {
+	defer func() { testOneShot = "" }()
+	for _, o := range []string{"sync", "nosync"} {
+		testOneShot = o
+		t.Run(o+"_basic", func(t *testing.T) { testBasic(t, "local") })
+		for _, cfg := range []struct{ n, shard int }{{5, 0}, {6, 3}} {
+			cfg := cfg
+			t.Run(fmt.Sprintf("%s_counters_n%d_shard%d", o, cfg.n, cfg.shard), func(t *testing.T) {
+				reps := testCounters(t, cfg.n, cfg.shard, "local")
+				checkOneShot(t, reps, cfg.n > cfg.shard && cfg.shard > 0)
+			})
+		}
+		for _, cfg := range []struct{ n, shard int }{{6, 3}, {9, 3}, {5, 0}} {
+			cfg := cfg
+			t.Run(fmt.Sprintf("%s_concurrent_n%d_shard%d", o, cfg.n, cfg.shard), func(t *testing.T) {
+				reps := testConcurrent(t, cfg.n, cfg.shard, "local", 16, 30)
+				checkOneShot(t, reps, false)
+			})
+		}
+	}
+}
+
+// checkOneShot checks that the replicas executed one-shot transactions, and
+// whether some transactions took the coordinator path.
+func checkOneShot(t *testing.T, reps []*Replica, mixed bool) {
+	// the replicas apply the last transactions after the clients get their
+	// replies: wait until the counts are stable
+	time.Sleep(200 * time.Millisecond)
+	one, all := 0, 0
+	for _, r := range reps {
+		one += r.os.total
+		all += r.executed
+	}
+	t.Logf("%d of %d executions one-shot", one, all)
+	if one == 0 {
+		t.Error("no one-shot execution")
+	}
+	if mixed && one == all {
+		t.Error("no transaction took the coordinator path")
+	}
+	if !mixed && one != all {
+		t.Errorf("%d executions not one-shot", all-one)
+	}
+}
+
+// testCounters: clients increment counters of a few keys concurrently, half of
+// them with a guard (which always holds); every value is returned once, and
+// the counters end up at the number of increments.
 func testCounters(t *testing.T, n, shard int, mode string) []*Replica {
 	cfg := struct{ n, shard int }{n, shard}
 	{
@@ -347,7 +424,11 @@ func testCounters(t *testing.T, n, shard int, mode string) []*Replica {
 						rnd := rand.New(rand.NewSource(int64(ci)))
 						for i := 0; i < perCli; i++ {
 							ks := rnd.Perm(keys)[:3]
-							cmds := []state.Command{state.Guard("f")}
+							var cmds []state.Command
+							if ci%2 == 0 {
+								cmds = append(cmds, state.Guard("f"))
+							}
+							off := len(cmds)
 							for _, k := range ks {
 								cmds = append(cmds, client.Incr(int64(k), "f", 1))
 							}
@@ -362,7 +443,7 @@ func testCounters(t *testing.T, n, shard int, mode string) []*Replica {
 								if seen[int64(k)] == nil {
 									seen[int64(k)] = make(map[string]bool)
 								}
-								v := string(vals[j+1])
+								v := string(vals[j+off])
 								if seen[int64(k)][v] {
 									t.Errorf("key %d: value %s returned twice", k, v)
 								}

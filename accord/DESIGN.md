@@ -67,10 +67,11 @@ Left out, as in `janus/`:
 | `Accept` / `AcceptOK` | 31–40 | coordinator ↔ `R_tx` | ballot, id, timestamp, dependencies / dependencies at that timestamp |
 | `Commit` (+ `Stable`) | 41–49 | → `R_tx` | ballot, id, timestamp, dependencies, `dep+`, path |
 | `CommitOK` | 50–52 | → coordinator (slow path only) | ballot, id |
-| `Read` / `ReadOK` | 100–109 | coordinator ↔ a nearby replica of each `S` | id, keys / values |
+| `Read` / `ReadOK` | 100–109 | coordinator ↔ a nearby replica of each `S` | id, keys / values (the results, for a one-shot transaction) |
 | `Apply` | 106, 110–113 | → `R_tx` | id, writes |
 | `Applied`, `Forget` | (not in the paper) | see "Dependency sets" | id |
 | `ReadWait`, `Delegate`, `Result` | (not in the paper) | see "Backlog execution" | id, key, queue / transaction, values read / reply |
+| `Ready` | (not in the paper) | replica → the replica at its position in each other shard; see "One-shot transactions" | id, shard |
 
 Each replica receives only the commands of its own shards, like Java with
 `send_minimal = MINIMAL`. When `Commit` and `Stable` go out together (the
@@ -129,7 +130,9 @@ Once `id` is stable at its coordinator:
 
 With backlog execution (below, on by default), the coordinator of a
 transaction whose read must wait behind others hands steps 1 and 2 over to
-the designated replica of the contended key.
+the designated replica of the contended key. A one-shot transaction (below,
+on by default) is not executed this way: each replica executes it under the
+condition of step 3, and the coordinator reads the results.
 
 Execution has no strongly connected components to compute, unlike Janus:
 dependencies with a higher timestamp are not waited for. Each transaction
@@ -206,6 +209,10 @@ on durability.
   the Cassandra image (below), and on by default.
 - Backlog execution is implemented, as in the Cassandra image (below), and
   on by default, with the designated replicas at position 0.
+- One-shot transactions are executed by every replica (below), with a
+  barrier across their shards, by default (`accordOneShot`: `sync`; also
+  `nosync`, and `off` as the Cassandra image). Backlog execution then only
+  applies to the other transactions.
 
 ## Differences with the Java implementation
 
@@ -301,6 +308,69 @@ transactions whose hot keys are designated in two regions cost their chains
 two one-way delays. At ci = 0.0001 it costs nothing. Details in
 `JAVA_DIFFERENCES.md`, entry 4.
 
+## One-shot transactions (oneshot.go)
+
+Backlog execution keeps the chain of a hot key in one region, but that
+region executes every contended transaction, and a transaction coordinated
+elsewhere still pays the round trip to it. A transaction whose shards need
+no values from each other needs no single executor at all. Each command
+computes its result and its write from its own key, so a transaction is
+one-shot unless it has a guard (`state.GUARD`) over the keys of several
+shards. The coordinator decides it when the transaction arrives, and says
+so in the `Commit` messages. A guard over a single shard goes to the
+replicas of that shard with its commands.
+
+- Each replica of a shard executes its part of a one-shot transaction when
+  it would answer a `Read` on the coordinator path: once the transaction is
+  stable there, and the conflicting transactions with a lower timestamp are
+  executed there, by either path. It applies the writes, keeps the results,
+  and sends `Applied` to the coordinator. No `Apply` is sent.
+- Barrier (`sync`, the default), as the `MStable` messages of Tempo's
+  multi-partition protocol: a replica ready to execute a transaction sends
+  `Ready` to the replica at the same position in each other shard of the
+  transaction, and executes it once it received `Ready` from all of them. On
+  AWS a position is a region, so this costs a hop within the region. The
+  pairing is symmetric, so every replica hears from its partners. A replica
+  cannot execute a transaction before its partners' `Ready`, so none
+  arrives after the transaction is forgotten.
+- Without the barrier (`nosync`), a replica executes as soon as it is
+  ready. Accord does not need the barrier: a transaction is stable only once
+  a quorum of every shard knows its timestamp, so a conflicting transaction
+  that starts later is ordered after it, and waits for it, in every shard.
+  On the coordinator path too, `Apply` may reach one shard long before
+  another.
+- The coordinator sends its `Read`s as before, to the nearest replica of each
+  shard whose commands read. That replica answers with the results once it
+  has executed the transaction, or at once if it already has.
+
+Every replica of a shard executes the transactions of a key in timestamp
+order from the same state, so each computes the writes that a coordinator
+would have computed from the values read at one of them: the guarantees do
+not change. `TestOneShot` mixes one-shot transactions and guarded ones on two
+shards (coordinator path) on the same keys.
+
+Effect, in the simulation of the AWS deployment (`wan_test.go`, 20 s, client
+routing; "coordinator" is the coordinator path with backlog execution at
+position 0):
+
+| ci | Clients per site | Coordinator | One-shot, barrier | One-shot, no barrier |
+| --- | --- | --- | --- | --- |
+| 0.01 | 200 | 1,979 tx/s, p99 1,077 ms | 2,264, p99 817 | 2,282, p99 813 |
+| 0.01 | 400 | 3,040, p99 1,092 | 3,506, p99 851 | 3,526, p99 849 |
+| 0.01 | 800 | 5,008, p99 1,134 | 6,018, p99 862 | 6,072, p99 862 |
+| 0.0001 | 200 | 5,201 | 5,268 | 5,267 |
+| 0.0001 | 400 | 8,665 | 9,005 | 8,994 |
+
+The barrier costs nothing measurable. A replica waits 4.5–6 ms at it on
+average at ci = 0.01 and 1–2 ms at ci = 0.0001, the gap between the two
+shards' replicas becoming ready rather than the hop itself. At 800 clients
+per site the 12 cores of the machine are the limit (CPU 1,050%). At ci =
+0.01 latency now comes from the commit protocol: 84% of the transactions
+take the slow path at 800 clients per site, and a transaction waits for
+its dependencies to commit. Every 10 s a replica logs the transactions it
+coordinated as one-shot, those it executed, and the mean wait at the
+barrier.
+
 ## Implementation notes
 
 Choices the pseudocode leaves open, or that the tests showed necessary:
@@ -356,13 +426,14 @@ Choices the pseudocode leaves open, or that the tests showed necessary:
 
 ## Tests
 
-`go test ./accord` (about 60 s), in the three modes of `accordOptimise`:
+`go test ./accord` (about 80 s), in the three modes of `accordOptimise`:
 
 - `TestFastQuorum`: the fast quorum sizes of Java for n = 1, 3, 5, 7.
 - `TestTxnsBasic`: reads, writes, the column model, deletes, the guard,
   single commands, malformed transactions, on two shards.
-- `TestCounters`: concurrent guarded increments of hot counters on one and
-  two shards. Every increment counts once, no value is returned twice.
+- `TestCounters`: concurrent increments of hot counters on one and two
+  shards, half of them guarded. Every increment counts once, no value is
+  returned twice.
 - `TestDeadline`: `TestCounters` and `TestConcurrentTxns` with
   deadline-ordered delivery (`Y` = 20 ms); some PreAccepts must be held.
 - `TestConcurrentTxns`: random transactions. The replicas of a shard write
@@ -372,13 +443,20 @@ Choices the pseudocode leaves open, or that the tests showed necessary:
   end.
 - `TestBacklog`: `TestCounters` and `TestConcurrentTxns` with backlog
   execution off, by hash and at position 1 (the other tests use the default,
-  position 0); transactions must be delegated (none when off).
+  position 0), and the one-shot path off; transactions must be delegated
+  (none when off).
+- `TestOneShot`: `TestTxnsBasic` (with guards on one shard), `TestCounters`
+  and `TestConcurrentTxns` (also on 3 shards) with the one-shot path, with
+  and without the barrier. Half of `TestCounters`' clients send a guard, so
+  that guarded transactions on two shards take the coordinator path on the
+  same keys as one-shot ones.
 - `TestWAN` (skipped unless `ACCORD_WAN` is set): the Calvin micro-benchmark
   on the AWS deployment simulated in one process (`linkDelay` delays each
   message by the one-way latency between the regions of its replicas).
-  For example `ACCORD_WAN=20 ACCORD_CLIENTS=800 ACCORD_BACKLOG=2 go test
-  ./accord -run TestWAN -v`. At ci = 0.01 and backlog off, it gives the
-  throughput measured on AWS.
+  For example `ACCORD_WAN=20 ACCORD_CLIENTS=800 ACCORD_ONESHOT=nosync go
+  test ./accord -run TestWAN -v`. At ci = 0.01, with backlog execution and
+  the one-shot path off, it gives the throughput measured on AWS on 20
+  December.
 
 All three paths occur in these tests. `go test -race` reports races only in
 the test harness and in `replica/replica.go`'s connection set-up, as for

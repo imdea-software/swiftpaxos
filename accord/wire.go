@@ -394,7 +394,8 @@ func (m *AcceptOK) Unmarshal(r io.Reader) error {
 }
 
 // Commit (line 41), with the Stable message of the fast and medium paths
-// (Stable = 1). Deps and DepsPlus are those of the recipient's shard.
+// (Stable = 1). Deps and DepsPlus are those of the recipient's shard. OneShot:
+// the replicas execute the transaction (oneshot.go).
 type Commit struct {
 	Id       TxnId
 	Ballot   int32
@@ -402,6 +403,7 @@ type Commit struct {
 	Shards   uint64
 	Path     uint8
 	Stable   uint8
+	OneShot  uint8
 	Cmds     []state.Command
 	Deps     []TxnId
 	DepsPlus []TxnId
@@ -416,6 +418,7 @@ func (m *Commit) Marshal(w io.Writer) {
 	e.u64(m.Shards)
 	e.u8(m.Path)
 	e.u8(m.Stable)
+	e.u8(m.OneShot)
 	e.cmds(m.Cmds)
 	e.ids(m.Deps)
 	e.ids(m.DepsPlus)
@@ -428,6 +431,7 @@ func (m *Commit) Unmarshal(r io.Reader) error {
 	m.Shards = d.u64()
 	m.Path = d.u8()
 	m.Stable = d.u8()
+	m.OneShot = d.u8()
 	m.Cmds = d.cmds()
 	m.Deps = d.ids()
 	m.DepsPlus = d.ids()
@@ -580,7 +584,28 @@ func (m *Result) Unmarshal(r io.Reader) error {
 	return d.err
 }
 
-// ReadOK (line 109).
+// Ready (oneshot.go, the barrier): the replica is ready to execute a one-shot
+// transaction on its shard.
+type Ready struct {
+	Id    TxnId
+	Shard int32
+}
+
+func (m *Ready) New() fastrpc.Serializable { return new(Ready) }
+func (m *Ready) Marshal(w io.Writer) {
+	e := &enc{w: w}
+	e.ts(m.Id)
+	e.i32(m.Shard)
+}
+func (m *Ready) Unmarshal(r io.Reader) error {
+	d := &dec{r: r}
+	m.Id = d.ts()
+	m.Shard = d.i32()
+	return d.err
+}
+
+// ReadOK (line 109). For a one-shot transaction (oneshot.go), the results of
+// the shard's commands, in their order.
 type ReadOK struct {
 	Id    TxnId
 	Shard int32
